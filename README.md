@@ -106,6 +106,9 @@ Runs `blood check`, `blood lint` on every package and example, `blood test`, all
 - [docs/openapi-and-docs.md](docs/openapi-and-docs.md)
 - [docs/streaming-and-sse.md](docs/streaming-and-sse.md)
 - [docs/edge-and-deployment.md](docs/edge-and-deployment.md)
+- [docs/formal-verification.md](docs/formal-verification.md)
+- [specs/README.md](specs/README.md)
+- [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## License
 

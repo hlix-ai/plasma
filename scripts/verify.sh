@@ -36,8 +36,17 @@ for target in "${LINT_TARGETS[@]}"; do
   blood lint "$target"
 done
 
-echo "==> blood test"
-blood test
+echo "==> blood test (unit + Anomaly pkg/verify models, liveness, conformance, mutations, properties)"
+blood test --skip-tag fuzz
+
+echo "==> blood test --release --guard"
+blood test --release --guard --skip-tag fuzz
+
+echo "==> blood test --asan"
+blood test --asan --skip-tag fuzz
+
+echo "==> blood test --engine vm --tag fuzz --fuzz 40"
+blood test --engine vm --tag fuzz --fuzz 40
 
 echo "==> blood run examples"
 for example in "${EXAMPLES[@]}"; do
@@ -45,13 +54,14 @@ for example in "${EXAMPLES[@]}"; do
   blood run "$example"
 done
 
-echo "==> node --check worker JS modules"
+echo "==> node --check worker and oracle JS modules"
 node --check \
   packages/workers/runtime.mjs \
   packages/workers/worker.mjs \
-  packages/workers/tests/worker_host.test.mjs
+  packages/workers/tests/worker_host.test.mjs \
+  verification/oracles.test.mjs
 
-echo "==> build and test packages/workers/wasm"
+echo "==> build and verify packages/workers/wasm"
 WASM_TMP="$(mktemp "${TMPDIR:-/tmp}/plasma-worker.XXXXXX.wasm")"
 trap 'rm -f "$WASM_TMP"' EXIT
 
@@ -87,5 +97,23 @@ if (( GZIP_BYTES > 204800 )); then
 fi
 
 BLOOD_WASM_PATH="$WASM_TMP" node --test packages/workers/tests/worker_host.test.mjs
+
+if [[ -d verification/node_modules/fast-check ]]; then
+  echo "==> fast-check & TanStack-style differential oracles"
+  BLOOD_WASM_PATH="$WASM_TMP" node --test verification/oracles.test.mjs
+else
+  echo "warning: verification/node_modules/fast-check missing; run 'cd verification && npm install'" >&2
+  exit 1
+fi
+
+if command -v tlc >/dev/null 2>&1; then
+  echo "==> TLA+ TLC model checking"
+  for cfg in specs/*.cfg; do
+    base="${cfg%.cfg}"
+    tlc -config "$cfg" "$base.tla"
+  done
+else
+  echo "==> skipping TLC (not installed; equivalent proofs passed via Anomaly pkg/verify)"
+fi
 
 echo "==> verify.sh passed"

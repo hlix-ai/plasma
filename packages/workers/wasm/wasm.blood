@@ -74,6 +74,25 @@ impl plasma.Schema for EdgeItem {
     }
 }
 
+@derive(Eq, Show, std.Json)
+priv struct QueryPairOut {
+    k: str,
+    v: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct QueryEchoOut {
+    pairs: Vec<QueryPairOut>,
+}
+
+impl plasma.Schema for QueryEchoOut {
+    fn schema_name() -> str { "QueryEchoOut" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("QueryEchoOut")
+            .required_field("pairs", plasma.JsonSchema.array(plasma.JsonSchema.object("")))
+    }
+}
+
 priv fn edge_router() -> plasma.Router {
     plasma.Router.new()
         .with_info("Plasma Edge API", "0.1.0", "Blood-native Plasma API running on Cloudflare Workers (Wasm).")
@@ -106,6 +125,13 @@ priv fn edge_router() -> plasma.Router {
                 .summary("Stream edge SSE events")
                 .tag("edge")
                 .response_sse("Server-Sent Events stream")
+        )
+        .route(
+            plasma.Route.get("echo_query", "/echo-query")
+                .summary("Echo parsed query pairs for differential oracle verification")
+                .tag("edge")
+                .response_typed<QueryEchoOut>(200, "Decoded query pairs")
+                .validation_error_response()
         )
 }
 
@@ -143,6 +169,14 @@ priv layer EdgeAppHandler: plasma.Handler {
                             s.emit_with_id("2", "edge", "world")
                             s.finish()
                         },
+                        "echo_query" => {
+                            let q = plasma.Query.from_ctx(ctx)?
+                            let out: Vec<QueryPairOut> = []
+                            for pair in q.pairs {
+                                out.push(QueryPairOut { k: pair.0, v: pair.1 })
+                            }
+                            plasma.Response.json(200, QueryEchoOut { pairs: move out })
+                        },
                         _ => plasma.Response.not_found("unknown route"),
                     }
                 }
@@ -161,7 +195,7 @@ priv fn make_demo_tokens() -> (Map<str, plasma.Principal>, Map<str, plasma.Princ
 priv fn dispatch_edge_json(req_json: str) -> u16 needs { plasma.workers.EdgeSink, plasma.Clock } {
     let (bearer, keys) = make_demo_tokens()
     let auth_cfg = plasma.BearerAuthConfig {
-        public_paths: ["/health", "/events", "/items/*", "/openapi.json", "/docs", "/redoc"],
+        public_paths: ["/health", "/events", "/echo-query", "/items/*", "/openapi.json", "/docs", "/redoc"],
     }
     let cors_cfg = plasma.CorsConfig {}
     let req_id_cfg = plasma.RequestIdConfig {}

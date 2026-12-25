@@ -1,0 +1,11 @@
+{
+  "name": "plasma-verification-oracles",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test oracles.test.mjs"
+  },
+  "devDependencies": {
+    "fast-check": "^3.23.2"
+  }
+}

@@ -1,0 +1,158 @@
+/// Formal property verification, request-smuggling checks, chunked transfer oracle,
+/// and VM fuzzing for `plasma.serve` HTTP/1.1 framing.
+namespace plasma.serve
+
+/// Independent RFC 9112 chunked transfer-encoding decoder oracle.
+priv fn decode_chunked_body_oracle(wire: str) -> Result<str, str> {
+    let sep = try { wire.find("\r\n\r\n")? } catch { NotFound => return .Err("missing headers") }
+    let pos = sep + 4
+    let out = std.bytes.Bytes.new()
+    loop () {
+        let rest_end = find_crlf_from(wire, pos)
+        let .Some(eol) = rest_end else { return .Err("missing chunk size CRLF") }
+        let size_hex = slice_range(wire, pos, eol)
+        let chunk_len = match parse_hex_u64(size_hex) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        pos = eol + 2
+        if chunk_len == 0 {
+            if pos + 2 > wire.len() || wire.byte(pos) != '\r' || wire.byte(pos + 1) != '\n' {
+                return .Err("missing final CRLF")
+            }
+            return .Ok(std.bytes.Bytes.into_str_lossy(move out))
+        }
+        if pos + chunk_len + 2 > wire.len() {
+            return .Err("truncated chunk body")
+        }
+        for i in pos..(pos + chunk_len) {
+            out.push_byte(wire.byte(i))
+        }
+        pos += chunk_len
+        if wire.byte(pos) != '\r' || wire.byte(pos + 1) != '\n' {
+            return .Err("missing chunk trailing CRLF")
+        }
+        pos += 2
+    }
+}
+
+priv fn find_crlf_from(s: str, start: u64) -> Option<u64> {
+    if start + 1 >= s.len() { return .None }
+    for i in start..(s.len() - 1) {
+        if s.byte(i) == '\r' && s.byte(i + 1) == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Result<u64, str> {
+    if s.is_empty() { return .Err("empty hex") }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .Err("invalid hex char")
+        }
+        acc = acc * 16 + d
+    }
+    .Ok(acc)
+}
+
+test "property: fragmented multi-byte utf8 http1 request stays incomplete until exact byte arrives" {
+    let body = "héllo 🌍 plasma"
+    let raw_str = "POST /utf8 HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let raw = std.bytes.of_str(raw_str)
+    for split in 0..raw.len() {
+        let part: [u8] = raw[0..split]
+        let outcome = parse_request(part, 1024)
+        assert outcome is .Incomplete
+    }
+    let full = parse_request(raw, 1024)
+    let .Complete { req, consumed } = full else { fail plasma.HttpError.internal("expected Complete") }
+    assert consumed == raw.len()
+    assert req.method == .POST
+    assert req.path == "/utf8"
+    assert req.body == body
+}
+
+test "property: http1 parser rejects request smuggling patterns" {
+    // Conflicting duplicate Content-Length headers.
+    let dup_cl = "POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello"
+    assert parse_request(std.bytes.of_str(dup_cl), 1024) is .Invalid { status: 400, .. }
+
+    // Both Transfer-Encoding and Content-Length present (RFC 9112 §6.3).
+    let te_cl = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello"
+    assert parse_request(std.bytes.of_str(te_cl), 1024) is .Invalid { status: 400, .. }
+
+    // Extra space tokens in request line.
+    let extra_tok = "GET /x extra HTTP/1.1\r\n\r\n"
+    assert parse_request(std.bytes.of_str(extra_tok), 1024) is .Invalid { status: 400, .. }
+}
+
+test "property: encode_response strips crlf from headers preventing response splitting" {
+    verify.property(.{ seed: 404, trials: 100 }) { mut t =>
+        let n = t.pick(20) + 1
+        let injected = std.bytes.Bytes.with_capacity(n)
+        let alpha = "val\r\nX-Evil:1"
+        for _ in 0..n {
+            injected.push_byte(alpha.byte(t.pick(alpha.len())))
+        }
+        let val = std.bytes.Bytes.into_str_lossy(move injected)
+        let resp = plasma.Response.ok("ok").with_header("x-custom", val)
+        let wire = (try encode_response(resp).to_str()).ok() ?? ""
+        !wire.contains("X-Evil:1\r\n") && !wire.contains("\r\n\r\nX-Evil")
+    }
+}
+
+test "property: 204 and 304 responses serialize with zero body bytes" {
+    let r204 = plasma.Response.no_content()
+    let w204 = encode_response(r204).to_str()?
+    assert w204.ends_with("\r\n\r\n")
+    assert !w204.contains("content-length:")
+
+    let r304 = plasma.Response.empty(304)
+    let w304 = encode_response(r304).to_str()?
+    assert w304.ends_with("\r\n\r\n")
+}
+
+test "differential oracle: chunked response encoder matches rfc9112 decoder oracle" {
+    verify.property(.{ seed: 505, trials: 150 }) { mut t =>
+        let count = t.pick(6)
+        let s = plasma.ChunkStream.new("text/plain")
+        let want: str = ""
+        for _ in 0..count {
+            let len = t.pick(20)
+            let buf = std.bytes.Bytes.with_capacity(len)
+            for _ in 0..len {
+                buf.push_byte('a' + t.pick(26).to_u8())
+            }
+            let chunk = std.bytes.Bytes.into_str_lossy(move buf)
+            want.push(chunk)
+            s.write(chunk)
+        }
+        let wire = (try encode_response(s.finish()).to_str()).ok() ?? ""
+        match decode_chunked_body_oracle(wire) {
+            .Ok(got) => got == want,
+            .Err(_) => false,
+        }
+    }
+}
+
+@tag("fuzz")
+test "fuzz http1 parse_request never traps on arbitrary byte sequences" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(120)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        raw.push(t.pick(256).to_u8())
+    }
+    let outcome = parse_request(raw, 1024)
+    assert outcome is .Complete { .. } | .Incomplete | .Invalid { .. }
+}

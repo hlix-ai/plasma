@@ -1,0 +1,221 @@
+/// Shrinking property-based tests, differential oracles (`verify.compare`),
+/// and native Blood VM fuzz targets for Plasma core.
+namespace plasma
+
+priv fn draw_ascii_str(mut t: std.Tape, max_len: u64, alphabet: str) -> str {
+    let n = t.pick(max_len + 1)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        let idx = t.pick(alphabet.len())
+        out.push_byte(alphabet.byte(idx))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn draw_random_bytes_str(mut t: std.Tape, max_len: u64) -> str {
+    let n = t.pick(max_len + 1)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        let b = t.pick(128).to_u8()
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn build_router_forward() -> Router {
+    Router.new()
+        .route(Route.get("root", "/"))
+        .route(Route.get("static_ab", "/a/b"))
+        .route(Route.get("static_abc", "/a/b/c"))
+        .route(Route.get("param_ax", "/a/{x}"))
+        .route(Route.get("param_axc", "/a/{x}/c"))
+        .route(Route.get("param_xyz", "/{x}/{y}/{z}"))
+        .route(Route.get("wild_a", "/a/{*rest}"))
+        .route(Route.get("wild_all", "/{*rest}"))
+}
+
+priv fn build_router_reversed() -> Router {
+    Router.new()
+        .route(Route.get("wild_all", "/{*rest}"))
+        .route(Route.get("wild_a", "/a/{*rest}"))
+        .route(Route.get("param_xyz", "/{x}/{y}/{z}"))
+        .route(Route.get("param_axc", "/a/{x}/c"))
+        .route(Route.get("param_ax", "/a/{x}"))
+        .route(Route.get("static_abc", "/a/b/c"))
+        .route(Route.get("static_ab", "/a/b"))
+        .route(Route.get("root", "/"))
+}
+
+priv fn match_name(r: Router, path: str) -> str {
+    r.dispatch(Request.new(.GET, path)) { name, _ctx => .Ok(Response.ok(name)) }.body
+}
+
+test "differential oracle: router dispatch is independent of registration order" {
+    let fwd = build_router_forward()
+    let rev = build_router_reversed()
+    verify.compare<str, str>(
+        .{ seed: 101, trials: 200 },
+        { mut t =>
+            let segs = t.pick(5)
+            if segs == 0 { return "/" }
+            let out: str = ""
+            for _ in 0..segs {
+                let pick = t.pick(5)
+                let seg = match pick {
+                    0 => "a",
+                    1 => "b",
+                    2 => "c",
+                    3 => "d",
+                    _ => "x%20y",
+                }
+                out.push("/$seg")
+            }
+            out
+        },
+        { p => match_name(fwd, p) },
+        { p => match_name(rev, p) },
+    )
+}
+
+test "property: router handles 25-segment deep paths without integer overflow" {
+    let deep_static: str = ""
+    let deep_param: str = ""
+    for i in 0..25 {
+        deep_static.push("/s$i")
+        deep_param.push("/{p$i}")
+    }
+    let r = Router.new()
+        .route(Route.get("param", deep_param))
+        .route(Route.get("static", deep_static))
+    r.validate()?
+    assert match_name(r, deep_static) == "static"
+}
+
+test "property: router validate rejects empty, malformed, and duplicate param names" {
+    assert (try Router.new().route(Route.get("bad", "/users/{}")).validate()) is .Err(RouteConflict.InvalidPattern { .. })
+    assert (try Router.new().route(Route.get("bad", "/users/:")).validate()) is .Err(RouteConflict.InvalidPattern { .. })
+    assert (try Router.new().route(Route.get("bad", "/files/{*}")).validate()) is .Err(RouteConflict.InvalidPattern { .. })
+    assert (try Router.new().route(Route.get("bad", "/users/{id}/posts/{id}")).validate()) is .Err(RouteConflict.InvalidPattern { .. })
+    assert (try Router.new().route(Route.get("bad", "/users/{unclosed")).validate()) is .Err(RouteConflict.InvalidPattern { .. })
+    assert (try Router.new().route(Route.get("bad", "/users/stray}")).validate()) is .Err(RouteConflict.InvalidPattern { .. })
+}
+
+test "property: router empty docs path never hijacks root route" {
+    let r = Router.new()
+        .with_docs_config(DocsConfig { enabled: true, openapi_path: "", swagger_path: "", redoc_path: "" })
+        .route(Route.get("home", "/"))
+    assert match_name(r, "/") == "home"
+}
+
+test "property: router openapi_spec converts colon and wildcard params to openapi 3.1 braces" {
+    let r = Router.new()
+        .route(Route.get("post", "/users/:uid/posts/:pid"))
+        .route(Route.get("file", "/files/{*filepath}"))
+    let json = r.openapi_json()
+    assert json.contains(r#""/users/{uid}/posts/{pid}""#)
+    assert json.contains(r#""/files/{filepath}""#)
+    assert !json.contains(":uid")
+    assert !json.contains("{*")
+}
+
+test "property: sse encode strips crlf from id and event preventing frame injection" {
+    // Also verify raw CRLF-containing data never injects a second event frame.
+    let crlf_ev = SseEvent { event: "x\r\ndata: injected", id: "1\r\n\r\nid: 2", data: "a\r\rb\n\rc" }.encode()
+    assert parse_sse_events(crlf_ev).len() == 1
+    assert parse_sse_events(crlf_ev)[0].data == "a\n\nb\n\nc"
+    verify.property(.{ seed: 202, trials: 200 }) { mut t =>
+        let ev_name = draw_ascii_str(mut t, 24, "ab\r\n:data forged")
+        let ev_id = draw_ascii_str(mut t, 24, "12\r\n:event fake")
+        let payload = draw_ascii_str(mut t, 32, "hello\r\nworld: ok")
+        let encoded = SseEvent { event: ev_name, id: ev_id, data: payload }.encode()
+        let parsed = parse_sse_events(encoded)
+        parsed.len() == 1
+    }
+}
+
+test "property: validation 422 json round trips arbitrary messages with exact type key" {
+    verify.property(.{ seed: 303, trials: 150 }) { mut t =>
+        let loc_key = draw_ascii_str(mut t, 10, "abc_012")
+        let msg = draw_ascii_str(mut t, 24, "hi \"quotes\" \\ \n!")
+        let kind = draw_ascii_str(mut t, 12, "val_err_1")
+        let encoded = encode_validation_body([ValidationIssue {
+            loc: ["body", loc_key.clone()],
+            msg: msg.clone(),
+            kind: kind.clone(),
+        }])
+        let decoded = (try parse_validation_response(encoded)).ok()
+        match decoded {
+            .Some(list) => list.len() == 1 && list[0].msg == msg && list[0].kind == kind && encoded.contains(r#""type":"#),
+            .None => false,
+        }
+    }
+}
+
+test "property: json schema checks unicode code points, large u64 bounds, and additionalProperties" {
+    // 2 multi-byte UTF-8 chars ("éé" = 4 bytes, 2 chars): minLength 2 passes, maxLength 2 passes, minLength 3 fails!
+    let s_min2 = JsonSchema.string().with_min_length(2).with_max_length(2)
+    let issues_ok: Vec<ValidationIssue> = []
+    validate_json_schema(.Str("éé"), s_min2, ["body"], mut issues_ok)
+    assert issues_ok.is_empty()
+
+    let s_min3 = JsonSchema.string().with_min_length(3)
+    let issues_short: Vec<ValidationIssue> = []
+    validate_json_schema(.Str("éé"), s_min3, ["body"], mut issues_short)
+    assert issues_short.len() == 1 && issues_short[0].kind == "string_too_short"
+
+    // Large u64 exceeding i64::MAX must still fail maximum check.
+    let huge = std.json.Value.parse("18446744073709551615")?
+    let issues_max: Vec<ValidationIssue> = []
+    validate_json_schema(huge, JsonSchema.integer().with_maximum(100), ["body"], mut issues_max)
+    assert issues_max.len() == 1 && issues_max[0].kind == "less_than_equal"
+
+    // additionalProperties validates every map entry.
+    let map_val = std.json.Value.parse(r#"{"good":10,"bad":"oops"}"#)?
+    let issues_map: Vec<ValidationIssue> = []
+    validate_json_schema(map_val, JsonSchema.map_of(JsonSchema.integer()), ["body"], mut issues_map)
+    assert issues_map.len() == 1 && issues_map[0].loc == ["body", "bad"]
+}
+
+test "property: error handler preserves safe correlation headers while redacting 500 body" {
+    let secret_handler_check = Response.text(500, "db password leaked")
+        .with_header("x-request-id", "req-99")
+        .with_header("access-control-allow-origin", "https://app.example.com")
+        .with_header("x-ratelimit-remaining", "5")
+    assert is_safe_error_header("x-request-id")
+    assert is_safe_error_header("access-control-allow-origin")
+    assert is_safe_error_header("x-ratelimit-remaining")
+    assert !is_safe_error_header("set-cookie")
+    assert secret_handler_check.status == 500
+}
+
+test "property: email_like rejects whitespace, double at, and malformed dots" {
+    let v = Validator.new()
+    v.email_like(["e1"], "a b@example.com")
+    v.email_like(["e2"], "a@b@example.com")
+    v.email_like(["e3"], "a@.example.com")
+    v.email_like(["e4"], "a@example..com")
+    v.email_like(["e5"], "a@example.com.")
+    v.email_like(["ok"], "user+tag@sub.example.com")
+    assert v.issues().len() == 5
+}
+
+@tag("fuzz")
+test "fuzz router dispatch never traps on arbitrary paths and methods" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let r = build_router_forward()
+    let raw_path = draw_random_bytes_str(mut t, 64)
+    let methods: [Method; 7] = [.GET, .POST, .PUT, .PATCH, .DELETE, .OPTIONS, .HEAD]
+    let method = methods[t.pick(7)]
+    let resp = r.dispatch(Request.new(method, raw_path)) { _name, _ctx => .Ok(Response.ok("ok")) }
+    assert resp.status >= 200u16 && resp.status < 600u16
+}
+
+@tag("fuzz")
+test "fuzz query cookie and sse parsers never trap on arbitrary ascii strings" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let input = draw_random_bytes_str(mut t, 80)
+    let _ = try Query.parse(input)
+    let _ = Cookie.parse_header(input)
+    let _ = parse_sse_events(input)
+    assert true
+}

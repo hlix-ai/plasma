@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Plasma — Blood-native web framework | hlix.ai</title>
+  <meta name="description" content="FastAPI-inspired, Blood-native web framework with compile-time DI, automatic OpenAPI 3.1, async HTTP/1.1 keep-alive, and Cloudflare Workers Wasm." />
+  <meta property="og:title" content="Plasma — Blood-native web framework | hlix.ai" />
+  <meta property="og:description" content="FastAPI-inspired, Blood-native web framework with compile-time DI, automatic OpenAPI 3.1, async HTTP/1.1 keep-alive, and Cloudflare Workers Wasm." />
+  <meta property="og:url" content="https://plasma.hlix.ai" />
+  <meta property="og:image" content="https://plasma.hlix.ai/assets/hlix-og.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="./assets/plasma-favicon.svg" />
+  <link rel="apple-touch-icon" href="./assets/hlix-apple-touch-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="hero-glow" aria-hidden="true"></div>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand-group">
+        <a class="brand-tool-logo" href="#" title="plasma">
+          <img src="./assets/plasma-logo.svg" alt="plasma" />
+        </a>
+        <a class="brand-by-hlix" href="https://hlix.ai" target="_blank" rel="noopener" title="Built by hlix.ai">
+          <span>by</span>
+          <img src="./assets/hlix-logo-wordmark-dark-bg.png" alt="hlix.ai" />
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="hlix.ai open-source stack">
+        <a href="https://plasma.hlix.ai" class="active">plasma</a>
+        <a href="https://agents.hlix.ai" class="">agents</a>
+        <a href="https://checks.hlix.ai" class="">checks</a>
+        <a href="#docs">Docs</a>
+      </nav>
+      <div class="nav-actions">
+        <a class="btn-ghost" href="https://github.com/hlix-ai/plasma" target="_blank" rel="noopener"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.531 1.032 1.531 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/></svg> GitHub</a>
+        <a class="btn-primary" href="https://hlix.ai" target="_blank" rel="noopener">hlix.ai ↗</a>
+      </div>
+    </div>
+  </header>
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-mark"><img src="./assets/plasma-favicon.svg" alt="plasma mark" /></div>
+        <div class="hero-badge"><span class="dot"></span> Blood 0.0.23+ · Zero External Dependencies · MIT</div>
+        <h1>The <span class="grad-text">Blood-native</span> web framework built for raw speed.</h1>
+        <p class="hero-sub">
+          Compile-time <code>needs</code>/<code>provide</code> DI, Axum-style typed extractors, automatic OpenAPI 3.1, async HTTP/1.1 keep-alive, and ~140 KiB Cloudflare Workers Wasm — in a single 1.71 MB native binary.
+        </p>
+
+        <div class="install-wrap" data-install-tabs>
+          <div class="install-tabs">
+            <div class="install-tab-list">
+              <button class="install-tab active" data-cmd="blood pkg add github:hlix-ai/plasma">blood pkg</button>
+              <button class="install-tab" data-cmd="git clone https://github.com/hlix-ai/plasma.git && cd plasma && blood test">git clone</button>
+            </div>
+            <span class="install-meta">Blood 0.0.23+</span>
+          </div>
+          <div class="install-cmd-row">
+            <div class="install-cmd"><span class="prompt">$</span><span data-install-cmd>blood pkg add github:hlix-ai/plasma</span></div>
+            <button class="copy-btn" data-copy-install data-copy-text="blood pkg add github:hlix-ai/plasma">Copy</button>
+          </div>
+        </div>
+
+        <div class="stat-strip">
+          <div class="stat-card">
+            <div class="stat-value grad-text">56,010 req/s</div>
+            <div class="stat-label">Peak throughput (3.65× Bun)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value grad-text">4.42 ms</div>
+            <div class="stat-label">Cold start (284× faster)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value grad-text">1.71 MB</div>
+            <div class="stat-label">Native release binary</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-value grad-text">86/100 (B)</div>
+            <div class="stat-label">blood-scanner · 147/147 tests</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Verified Apple M5 Max Benchmarks</div>
+            <h2 class="section-title">Head-to-head vs TypeScript + Hono on Bun 1.4.2</h2>
+            <p class="section-desc">
+              Real Hlix backend routes benchmarked over HTTP/1.1 persistent keep-alive comparing native Blood + async <code>plasma.serve</code> against Bun 1.4.2.
+            </p>
+          </div>
+        </div>
+
+        <div class="bench-grid">
+          <div class="bench-card">
+            <div class="bench-top">
+              <div>
+                <div class="bench-name">GET /v1/api/local-mirrors (404 fence)</div>
+                <div class="bench-sub">c=64 · HTTP/1.1 keep-alive · higher is better</div>
+              </div>
+              <span class="bench-mult">3.65× Bun</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label primary">Blood + async plasma.serve</span><span class="bar-val primary">56,010 req/s</span></div>
+              <div class="bar-track"><div class="bar-fill primary" data-width="100%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label">TypeScript + Hono (Bun 1.4.2)</span><span class="bar-val">15,326 req/s</span></div>
+              <div class="bar-track"><div class="bar-fill baseline" data-width="27.4%"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-card">
+            <div class="bench-top">
+              <div>
+                <div class="bench-name">GET /v1/api/hosting-regions</div>
+                <div class="bench-sub">c=64 · p99 3.35 ms vs 10.85 ms · higher is better</div>
+              </div>
+              <span class="bench-mult">2.11× Bun</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label primary">Blood + async plasma.serve</span><span class="bar-val primary">37,562 req/s</span></div>
+              <div class="bar-track"><div class="bar-fill primary" data-width="100%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label">TypeScript + Hono (Bun 1.4.2)</span><span class="bar-val">17,769 req/s</span></div>
+              <div class="bar-track"><div class="bar-fill baseline" data-width="47.3%"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-card">
+            <div class="bench-top">
+              <div>
+                <div class="bench-name">GET /health</div>
+                <div class="bench-sub">c=16 · p50 0.34 ms · higher is better</div>
+              </div>
+              <span class="bench-mult">1.55× Bun</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label primary">Blood + async plasma.serve</span><span class="bar-val primary">41,709 req/s</span></div>
+              <div class="bar-track"><div class="bar-fill primary" data-width="100%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label">TypeScript + Hono (Bun 1.4.2)</span><span class="bar-val">26,892 req/s</span></div>
+              <div class="bar-track"><div class="bar-fill baseline" data-width="64.5%"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-card">
+            <div class="bench-top">
+              <div>
+                <div class="bench-name">GET /v1/api/openapi.json (304 ETag)</div>
+                <div class="bench-sub">c=16 · p50 0.56 ms · higher is better</div>
+              </div>
+              <span class="bench-mult">1.61× Bun</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label primary">Blood + async plasma.serve</span><span class="bar-val primary">23,646 req/s</span></div>
+              <div class="bar-track"><div class="bar-fill primary" data-width="100%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label">TypeScript + Hono (Bun 1.4.2)</span><span class="bar-val">14,731 req/s</span></div>
+              <div class="bar-track"><div class="bar-fill baseline" data-width="62.3%"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-card">
+            <div class="bench-top">
+              <div>
+                <div class="bench-name">Cold Start Time</div>
+                <div class="bench-sub">Process launch to first 200 OK · lower is better</div>
+              </div>
+              <span class="bench-mult">284× faster</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label primary">Blood + plasma.serve</span><span class="bar-val primary">4.42 ms</span></div>
+              <div class="bar-track"><div class="bar-fill primary" data-width="3%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label">TypeScript + Hono (Bun 1.4.2)</span><span class="bar-val">1,254.3 ms</span></div>
+              <div class="bar-track"><div class="bar-fill baseline" data-width="100%"></div></div>
+            </div>
+          </div>
+
+          <div class="bench-card">
+            <div class="bench-top">
+              <div>
+                <div class="bench-name">Typecheck &amp; Loaded RAM</div>
+                <div class="bench-sub">Full check + c=16..64 RSS footprint · lower is better</div>
+              </div>
+              <span class="bench-mult">192× check · 43× less RAM</span>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label primary">Blood typecheck / Loaded RAM</span><span class="bar-val primary">0.05 s · 10.2–17.8 MB</span></div>
+              <div class="bar-track"><div class="bar-fill primary" data-width="4%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-meta"><span class="bar-label">TypeScript tsc / Bun Loaded RAM</span><span class="bar-val">9.59 s · 325–453 MB</span></div>
+              <div class="bar-track"><div class="bar-fill baseline" data-width="100%"></div></div>
+            </div>
+          </div>
+        </div>
+        <div class="bench-footnote">
+          Measured on Apple M5 Max against Hlix's production Hono/Bun 1.4.2 backend. Binary size: 1.71 MB. Test suite: 147/147 passing.
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="code">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Ergonomics Without Runtime Magic</div>
+            <h2 class="section-title">Drop <code>Depends()</code>. Keep OpenAPI 3.1.</h2>
+            <p class="section-desc">
+              Plasma replaces runtime dependency graphs with native Blood <code>needs</code> / <code>provide</code> layers, composable middleware, and FastAPI-compatible 422 validation.
+            </p>
+          </div>
+        </div>
+
+        <div class="code-shell" data-code-shell>
+          <div class="code-header">
+            <div class="code-tabs">
+              <button class="code-tab active" data-tab="hello">Quickstart API</button>
+              <button class="code-tab" data-tab="test">Offline TestClient</button>
+              <button class="code-tab" data-tab="middleware">Middleware &amp; DI</button>
+            </div>
+            <button class="copy-btn" data-copy-code data-copy-text="">Copy</button>
+          </div>
+
+          <div class="code-pane active" data-pane="hello">
+<pre>namespace hello_api
+
+pub shareable service Greeter {
+    fn greet(name: str, excited: bool) -&gt; str
+}
+
+pub layer Greeter.Friendly: Greeter {
+    fn greet(name: str, excited: bool) -&gt; str {
+        if excited { "Hello, $name!" } else { "Hello, $name." }
+    }
+}
+
+priv fn router() -&gt; plasma.Router {
+    plasma.Router.new()
+        .with_info("Hello API", "0.1.0", "Minimal Blood-native Plasma API.")
+        .route(
+            plasma.Route.get("hello", "/hello/{name}")
+                .path_param("name", plasma.JsonSchema.string(), "Caller name")
+                .query_param("excited", plasma.JsonSchema.boolean(), false, "Add exclamation")
+                .response_typed&lt;Greeting&gt;(200, "Greeting response")
+        )
+}
+
+priv layer AppHandler: plasma.Handler needs { Greeter } {
+    fn handle(req: plasma.Request) -&gt; plasma.Response {
+        router().dispatch(req) { name, ctx =&gt;
+            try {
+                match name {
+                    "hello" =&gt; {
+                        let caller = plasma.Path.str(ctx, "name")?
+                        let excited = plasma.Query.bool_or(ctx, "excited", false)?
+                        plasma.Response.json(200, Greeting { message: Greeter.greet(caller, excited) })
+                    },
+                    _ =&gt; plasma.Response.not_found("route not found"),
+                }
+            }
+        }
+    }
+}</pre>
+          </div>
+
+          <div class="code-pane" data-pane="test">
+<pre>// Test completely offline without opening a socket or mocking globals.
+provide { Greeter.Friendly, AppHandler } {
+    let res = plasma.TestClient.get("/hello/Plasma")
+        .query("excited", "true")
+        .send()
+    assert res.status() == 200
+}</pre>
+          </div>
+
+          <div class="code-pane" data-pane="middleware">
+<pre>// Composable middleware layers run once per request and populate RequestScope:
+// ErrorHandler -&gt; RequestId -&gt; Tracing -&gt; Cors -&gt; BearerAuth -&gt; RateLimit -&gt; AppHandler
+//
+// Missing service wiring is a compile-time error in Blood — never a runtime 500.
+// Built-in services: Clock, RequestIdGen, TraceSink, Auth, SessionStore,
+// CurrentUser, CurrentSession, CurrentRequest.</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="packages">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Workspace Architecture</div>
+            <h2 class="section-title">Explicit Capabilities, Zero Hidden State</h2>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Package</th>
+                <th>Path</th>
+                <th>Capabilities</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>plasma</code></td>
+                <td><code>packages/core</code></td>
+                <td><span class="pill gold">caps: []</span></td>
+                <td>Pure core: HTTP, router, typed extractors, 422 validation, OpenAPI 3.1, middleware, SSE, <code>TestClient</code></td>
+              </tr>
+              <tr>
+                <td><code>plasma.serve</code></td>
+                <td><code>packages/serve</code></td>
+                <td><span class="pill">[.Net, .Clock]</span></td>
+                <td>Native async HTTP/1.1 persistent keep-alive TCP server with bounded worker-pool concurrency</td>
+              </tr>
+              <tr>
+                <td><code>plasma.workers</code></td>
+                <td><code>packages/workers</code></td>
+                <td><span class="pill gold">caps: []</span></td>
+                <td>Edge JSON bridge, Cloudflare Workers runtime (<code>runtime.mjs</code>, <code>worker.mjs</code>, <code>wrangler.jsonc</code>)</td>
+              </tr>
+              <tr>
+                <td><code>plasma.workers.wasm</code></td>
+                <td><code>packages/workers/wasm</code></td>
+                <td><span class="pill">FFI (plasma_*)</span></td>
+                <td>Standalone <code>wasm32-unknown-unknown</code> <code>cdylib</code> edge API (~140 KiB gzipped)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="docs">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker">Documentation</div>
+            <h2 class="section-title">Quickstart &amp; Reference</h2>
+          </div>
+        </div>
+
+        <div class="docs-grid">
+          <aside class="docs-nav">
+            <a href="#doc-install">Installation</a>
+            <a href="#doc-routing">Routing &amp; Extractors</a>
+            <a href="#doc-openapi">OpenAPI 3.1 &amp; 422</a>
+            <a href="#doc-transports">Native &amp; Edge Wasm</a>
+          </aside>
+          <div class="docs-content">
+            <div class="doc-block" id="doc-install">
+              <h3>Installation</h3>
+              <p>Requires Blood <strong>0.0.23+</strong>. Add Plasma to your Blood workspace or clone the repository to run all examples and 147 tests locally.</p>
+<pre>blood pkg add github:hlix-ai/plasma
+blood check
+blood test</pre>
+            </div>
+            <div class="doc-block" id="doc-routing">
+              <h3>Routing &amp; Extractors</h3>
+              <p>Supports <code>{param}</code>, <code>:param</code>, <code>{*wildcard}</code> with deterministic <code>static &gt; param &gt; wildcard</code> precedence, sub-routers via <code>include_router</code>, automatic <code>HEAD</code> fallback, and <code>405</code> with <code>Allow</code>. Typed extractors cover <code>Path</code>, <code>Query</code>, <code>Header</code>, <code>Cookie</code>, <code>Json</code>, <code>Form</code>, and <code>RawBody</code>.</p>
+            </div>
+            <div class="doc-block" id="doc-openapi">
+              <h3>Automatic OpenAPI 3.1 &amp; 422 Validation</h3>
+              <p>Every typed route automatically generates OpenAPI 3.1.0 JSON (<code>/openapi.json</code>), Swagger UI (<code>/docs</code>), and ReDoc (<code>/redoc</code>). Invalid requests return FastAPI-compatible 422 JSON payloads with <code>loc</code>, <code>msg</code>, and <code>type</code> fields.</p>
+            </div>
+            <div class="doc-block" id="doc-transports">
+              <h3>Native TCP &amp; Cloudflare Workers Wasm</h3>
+              <p>Run the exact same <code>plasma.Handler</code> over <code>plasma.TestClient</code> in unit tests, <code>plasma.serve</code> for native multi-core HTTP/1.1 keep-alive servers, or compile to <code>wasm32-unknown-unknown</code> via <code>plasma.workers.wasm</code> for Cloudflare Workers.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer">
+    <div class="container">
+      <div class="section-kicker">hlix.ai Open-Source Blood Stack</div>
+      <div class="trio-grid">
+        <a class="trio-card current" href="https://plasma.hlix.ai">
+          <div class="trio-domain">plasma.hlix.ai</div>
+          <h4>Plasma</h4>
+          <p>Blood-native web framework with typed effects, OpenAPI 3.1, async HTTP/1.1, and Cloudflare Workers Wasm.</p>
+        </a>
+        <a class="trio-card " href="https://agents.hlix.ai">
+          <div class="trio-domain">agents.hlix.ai</div>
+          <h4>bloody-agents</h4>
+          <p>Durable serverless agent runtime with append-only replay logs, human approvals, and explicit capabilities.</p>
+        </a>
+        <a class="trio-card " href="https://checks.hlix.ai">
+          <div class="trio-domain">checks.hlix.ai</div>
+          <h4>bloody-checks</h4>
+          <p>Incremental content-hashed verification runner and native policy scanner built to crush 25-minute CI walls.</p>
+        </a>
+      </div>
+      <div class="footer-bottom">
+        <div class="footer-hlix">
+          <span>Built in Blood by</span>
+          <a href="https://hlix.ai" target="_blank" rel="noopener"><img src="./assets/hlix-logo-wordmark-dark-bg.png" alt="hlix.ai" /></a>
+          <span>· MIT License</span>
+        </div>
+        <div style="display:flex;gap:16px;">
+          <a href="https://github.com/hlix-ai/plasma" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://hlix.ai" target="_blank" rel="noopener">hlix.ai</a>
+          <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener">Blood Lang</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+  <script src="./app.js"></script>
+</body>
+</html>

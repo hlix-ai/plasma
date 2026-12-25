@@ -1,3 +1,9 @@
+<!-- hlix-site-header -->
+<p align="left">
+  <a href="https://plasma.hlix.ai"><img src="site/assets/plasma-logo.svg" alt="plasma" height="48" /></a>
+</p>
+
+[![Website](https://img.shields.io/badge/docs-plasma.hlix.ai-E40017?style=flat-square)](https://plasma.hlix.ai) [![Built by hlix.ai](https://img.shields.io/badge/by-hlix.ai-0B0B0C?style=flat-square)](https://hlix.ai)
 # Plasma
 
 A FastAPI-inspired, **Blood-native** web framework for Blood 0.0.23+ — zero external dependencies, zero hidden global state, compile-time ownership, typed effects, automatic OpenAPI 3.1, and edge/Wasm compatibility.

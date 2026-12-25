@@ -1,0 +1,36 @@
+/// Offline tests for `hello_api` showing service swapping via `provide` instead of `dependency_overrides`.
+namespace hello_api
+
+priv layer FormalGreeter: Greeter {
+    fn greet(name: str, _excited: bool) -> str {
+        "Good day, $name."
+    }
+}
+
+test "hello api swaps greeter service via provide without dependency overrides" {
+    provide { Greeter.Friendly, AppHandler } {
+        let res = plasma.TestClient.get("/hello/Mo").query("excited", "true").send()
+        assert res.status() == 200
+        assert res.json<Greeting>()? == Greeting { message: "Hello, Mo!" }
+    }
+
+    provide { FormalGreeter, AppHandler } {
+        let res = plasma.TestClient.get("/hello/Mo").query("excited", "true").send()
+        assert res.status() == 200
+        assert res.json<Greeting>()? == Greeting { message: "Good day, Mo." }
+    }
+}
+
+test "hello api validates echo json and serves openapi docs" {
+    provide { Greeter.Friendly, AppHandler } {
+        let bad = plasma.TestClient.post("/echo").raw_json(r#"{"text":""}"#).send()
+        assert bad.status() == 422
+        let issues = bad.validation_errors()?
+        assert issues[0].loc == ["body", "text"]
+        assert issues[0].kind == "string_too_short"
+
+        assert plasma.TestClient.get("/openapi.json").send().body().contains(r#""openapi":"3.1.0""#)
+        assert plasma.TestClient.get("/docs").send().status() == 200
+        assert plasma.TestClient.get("/redoc").send().status() == 200
+    }
+}

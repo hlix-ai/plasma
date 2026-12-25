@@ -1,0 +1,108 @@
+/// Offline Server-Sent Events (SSE) and NDJSON streaming example with `Last-Event-ID` resume.
+namespace sse_streaming
+
+@derive(Eq, Show, std.Json)
+pub struct FeedEvent {
+    pub seq: u64,
+    pub topic: str,
+    pub payload: str,
+}
+
+/// Event feed service provided via Blood `needs` / `provide`.
+pub shareable service EventFeed {
+    fn since(last_id: u64) -> Vec<FeedEvent>
+}
+
+/// Static offline feed emitting three sample events.
+pub layer EventFeed.Demo: EventFeed {
+    fn since(last_id: u64) -> Vec<FeedEvent> {
+        let all: Vec<FeedEvent> = [
+            FeedEvent { seq: 1, topic: "deploy", payload: "started" },
+            FeedEvent { seq: 2, topic: "deploy", payload: "warming" },
+            FeedEvent { seq: 3, topic: "deploy", payload: "ready" },
+        ]
+        let out: Vec<FeedEvent> = []
+        for ev in move all {
+            if ev.seq > last_id { out.push(move ev) }
+        }
+        out
+    }
+}
+
+priv fn stream_router() -> plasma.Router {
+    plasma.Router.new()
+        .with_info("Plasma SSE Streaming API", "0.1.0", "Offline SSE and NDJSON streaming demo.")
+        .route(
+            plasma.Route.get("events", "/events")
+                .summary("Subscribe to SSE event stream")
+                .header_param("Last-Event-ID", plasma.JsonSchema.string(), false, "Resume after event ID")
+                .response_sse("Server-Sent Events feed")
+        )
+        .route(
+            plasma.Route.get("ndjson", "/ndjson")
+                .summary("Stream events as NDJSON")
+                .response_schema(200, "application/x-ndjson", plasma.JsonSchema.string(), "NDJSON stream")
+        )
+}
+
+priv layer StreamAppHandler: plasma.Handler needs { EventFeed } {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        stream_router().dispatch(req) { name, ctx =>
+            let resp = match name {
+                "events" => {
+                    let last_id = match plasma.last_event_id(ctx) {
+                        .Some(raw) => (try std.num.parse_u64(raw)).ok() ?? 0u64,
+                        .None => 0u64,
+                    }
+                    let stream = plasma.SseStream.new()
+                    stream.retry(1500)
+                    for ev in EventFeed.since(last_id) {
+                        stream.push(plasma.SseEvent {
+                            id: "${ev.seq}",
+                            event: ev.topic,
+                            data: std.json.encode(ev),
+                        })
+                    }
+                    stream.finish()
+                },
+                "ndjson" => {
+                    let out = plasma.ChunkStream.ndjson()
+                    for ev in EventFeed.since(0) {
+                        out.write_json_line(ev)
+                    }
+                    out.finish()
+                },
+                _ => plasma.Response.not_found("route not found"),
+            }
+            .Ok(resp)
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+    } catch {
+        err => std.sys.Stdio.eprintln("sse-streaming output error: $err"),
+    }
+}
+
+/// Demonstrates SSE streaming, `Last-Event-ID` resume, and NDJSON streaming offline.
+pub fn main() needs { std.sys.Stdio } {
+    provide {
+        EventFeed.Demo,
+        plasma.RequestIdGen.Counter("sse"),
+        StreamAppHandler,
+        plasma.Handler.RequestId(plasma.RequestIdConfig {}),
+        plasma.Handler.Cors(plasma.CorsConfig {}),
+    } {
+        let full = plasma.TestClient.get("/events").send()
+        say("GET /events -> ${full.status()} (${full.chunks().len()} chunks)")
+
+        let resumed = plasma.TestClient.get("/events").header("Last-Event-ID", "1").send()
+        say("GET /events (Last-Event-ID: 1) -> ${resumed.sse_events().len()} frames")
+
+        let ndjson = plasma.TestClient.get("/ndjson").send()
+        say("GET /ndjson -> ${ndjson.status()} (${ndjson.chunks().len()} lines)")
+    }
+}

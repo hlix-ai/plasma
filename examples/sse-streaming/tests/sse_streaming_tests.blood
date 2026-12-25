@@ -1,0 +1,33 @@
+/// Offline tests for `sse_streaming` covering full SSE, `Last-Event-ID` resume, and NDJSON.
+namespace sse_streaming
+
+test "sse streaming supports resume via last event id and ndjson chunks" {
+    provide {
+        EventFeed.Demo,
+        plasma.RequestIdGen.Counter("s"),
+        StreamAppHandler,
+        plasma.Handler.RequestId(plasma.RequestIdConfig {}),
+        plasma.Handler.Cors(plasma.CorsConfig {}),
+    } {
+        let full = plasma.TestClient.get("/events").send()
+        assert full.status() == 200
+        assert full.header("content-type") == .Some("text/event-stream; charset=utf-8")
+        assert full.chunks().len() == 4
+        let evs = full.sse_events()
+        assert evs.len() == 4
+        assert evs[0].retry_ms == .Some(1500)
+        assert evs[1].id == "1"
+        assert evs[3].id == "3"
+
+        let resumed = plasma.TestClient.get("/events").header("Last-Event-ID", "2").send()
+        let r_evs = resumed.sse_events()
+        assert r_evs.len() == 2
+        assert r_evs[1].id == "3"
+        assert std.json.decode<FeedEvent>(r_evs[1].data)?.payload == "ready"
+
+        let nd = plasma.TestClient.get("/ndjson").send()
+        assert nd.status() == 200
+        assert nd.header("content-type") == .Some("application/x-ndjson")
+        assert nd.chunks().len() == 3
+    }
+}

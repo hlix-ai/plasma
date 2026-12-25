@@ -1,0 +1,350 @@
+/// CRUD Todo API showcasing:
+/// 1) Native Blood `needs` / `provide` (`TodoStore`)
+/// 2) Django-style middleware (`ErrorHandler`, `Cors`, `RequestId`, `Tracing`, `BearerAuth`, `RateLimit`)
+///    populating `CurrentUser` once for `/todos/*`
+/// 3) Axum-style extractors (`Path`, `Query`, `Json.extract_strict`) with 422 validation and OpenAPI 3.1.
+namespace crud_todo_openapi
+
+@derive(Eq, Show, std.Json)
+pub struct Todo {
+    pub id: u64,
+    pub title: str,
+    pub completed: bool = false,
+    pub priority: i64 = 3,
+    pub owner: str,
+}
+
+impl plasma.Schema for Todo {
+    fn schema_name() -> str { "Todo" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("Todo")
+            .required_field("id", plasma.JsonSchema.integer().with_format("uint64"))
+            .required_field("title", plasma.JsonSchema.string())
+            .required_field("completed", plasma.JsonSchema.boolean())
+            .required_field("priority", plasma.JsonSchema.integer().with_minimum(1).with_maximum(5))
+            .required_field("owner", plasma.JsonSchema.string())
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreateTodo {
+    pub title: str,
+    pub priority: i64 = 3,
+}
+
+impl plasma.Schema for CreateTodo {
+    fn schema_name() -> str { "CreateTodo" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("CreateTodo")
+            .required_field("title", plasma.JsonSchema.string().with_min_length(3).with_max_length(80))
+            .optional_field("priority", plasma.JsonSchema.integer().with_minimum(1).with_maximum(5))
+    }
+}
+
+impl plasma.Validate for CreateTodo {
+    fn validate(value: CreateTodo, mut v: plasma.Validator) {
+        v.non_empty(["body", "title"], value.title)
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpdateTodo {
+    pub title: Option<str> = .None,
+    pub completed: Option<bool> = .None,
+    pub priority: Option<i64> = .None,
+}
+
+impl plasma.Schema for UpdateTodo {
+    fn schema_name() -> str { "UpdateTodo" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("UpdateTodo")
+            .optional_field("title", plasma.JsonSchema.nullable(plasma.JsonSchema.string().with_min_length(3).with_max_length(80)))
+            .optional_field("completed", plasma.JsonSchema.nullable(plasma.JsonSchema.boolean()))
+            .optional_field("priority", plasma.JsonSchema.nullable(plasma.JsonSchema.integer().with_minimum(1).with_maximum(5)))
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TodoList {
+    pub items: Vec<Todo>,
+    pub total: u64,
+}
+
+impl plasma.Schema for TodoList {
+    fn schema_name() -> str { "TodoList" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("TodoList")
+            .required_field("items", plasma.JsonSchema.array(plasma.JsonSchema.ref_to("Todo")))
+            .required_field("total", plasma.JsonSchema.integer().with_format("uint64"))
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct HealthStatus {
+    status: str,
+}
+
+impl plasma.Schema for HealthStatus {
+    fn schema_name() -> str { "HealthStatus" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("HealthStatus")
+            .required_field("status", plasma.JsonSchema.string())
+    }
+}
+
+/// Storage service injected cleanly via `needs` / `provide`.
+pub shareable service TodoStore {
+    fn list(limit: u64, completed: Option<bool>) -> TodoList
+    fn get(id: u64) -> Option<Todo>
+    fn create(title: str, priority: i64, owner: str) -> Todo
+    fn update(id: u64, patch: UpdateTodo) -> Option<Todo>
+    fn remove(id: u64) -> bool
+}
+
+priv struct StoreState {
+    next_id: u64,
+    items: Vec<Todo>,
+}
+
+/// In-memory `TodoStore` layer for production demos and offline tests.
+pub layer TodoStore.Memory: TodoStore {
+    let state: std.sync.Mutex<StoreState> = std.sync.Mutex.new(StoreState { next_id: 1u64, items: [] })
+    fn list(limit: u64, completed: Option<bool>) -> TodoList {
+        state.with { s =>
+            let matched: Vec<Todo> = []
+            for item in s.items {
+                let keep = match completed {
+                    .Some(flag) => item.completed == flag,
+                    .None => true,
+                }
+                if keep { matched.push(item.clone()) }
+            }
+            let total = matched.len()
+            let items: Vec<Todo> = []
+            for item in move matched {
+                if items.len() >= limit { break }
+                items.push(move item)
+            }
+            TodoList { items: move items, total }
+        }
+    }
+    fn get(id: u64) -> Option<Todo> {
+        state.with { s =>
+            for item in s.items {
+                if item.id == id { return .Some(item.clone()) }
+            }
+            .None
+        }
+    }
+    fn create(title: str, priority: i64, owner: str) -> Todo {
+        state.with { mut s =>
+            let id = s.next_id
+            s.next_id += 1
+            let todo = Todo { id, title: title.clone(), completed: false, priority, owner: owner.clone() }
+            s.items.push(todo.clone())
+            todo
+        }
+    }
+    fn update(id: u64, patch: UpdateTodo) -> Option<Todo> {
+        state.with { mut s =>
+            for i in 0..s.items.len() {
+                if s.items[i].id == id {
+                    let next = s.items[i].clone()
+                    if patch.title is .Some(t) { next.title = t.clone() }
+                    if patch.completed is .Some(c) { next.completed = c }
+                    if patch.priority is .Some(p) { next.priority = p }
+                    let _ = std.mem.replace(mut s.items[i], next.clone())
+                    return .Some(next)
+                }
+            }
+            .None
+        }
+    }
+    fn remove(id: u64) -> bool {
+        state.with { mut s =>
+            for i in 0..s.items.len() {
+                if s.items[i].id == id {
+                    let _ = (try s.items.remove(i)).ok()
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn todos_router() -> plasma.Router {
+    let todos_sub = plasma.Router.new()
+        .route(
+            plasma.Route.get("list_todos", "/")
+                .summary("List todos")
+                .tag("todos")
+                .security("bearerAuth")
+                .query_param("limit", plasma.JsonSchema.integer().with_minimum(1).with_maximum(100), false, "Page size")
+                .query_param("completed", plasma.JsonSchema.boolean(), false, "Filter by completion")
+                .response_typed<TodoList>(200, "Todo list")
+                .validation_error_response()
+        )
+        .route(
+            plasma.Route.post("create_todo", "/")
+                .summary("Create todo")
+                .tag("todos")
+                .security("bearerAuth")
+                .json_body<CreateTodo>("Todo payload")
+                .response_typed<Todo>(201, "Created todo")
+        )
+        .route(
+            plasma.Route.get("get_todo", "/{id}")
+                .summary("Get todo")
+                .tag("todos")
+                .security("bearerAuth")
+                .path_param("id", plasma.JsonSchema.integer().with_format("uint64"), "Todo ID")
+                .response_typed<Todo>(200, "Todo item")
+                .error_response(404, "Todo not found")
+                .validation_error_response()
+        )
+        .route(
+            plasma.Route.patch("update_todo", "/{id}")
+                .summary("Update todo")
+                .tag("todos")
+                .security("bearerAuth")
+                .path_param("id", plasma.JsonSchema.integer().with_format("uint64"), "Todo ID")
+                .json_body<UpdateTodo>("Fields to update")
+                .response_typed<Todo>(200, "Updated todo")
+                .error_response(404, "Todo not found")
+        )
+        .route(
+            plasma.Route.delete("delete_todo", "/{id}")
+                .summary("Delete todo")
+                .tag("todos")
+                .security("bearerAuth")
+                .path_param("id", plasma.JsonSchema.integer().with_format("uint64"), "Todo ID")
+                .error_response(204, "Deleted")
+                .error_response(404, "Todo not found")
+        )
+
+    plasma.Router.new()
+        .with_info("Plasma Todo API", "0.1.0", "CRUD Todo API built with Blood-native Plasma.")
+        .with_tag("todos", "Todo management")
+        .with_bearer_auth("bearerAuth", "Bearer token authentication")
+        .route(
+            plasma.Route.get("health", "/health")
+                .summary("Health check")
+                .response_typed<HealthStatus>(200, "Healthy")
+        )
+        .include_router("/todos", move todos_sub)
+}
+
+priv layer TodoAppHandler: plasma.Handler needs { TodoStore } {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        let router = todos_router()
+        provide { plasma.RequestScope(req) } {
+            router.dispatch(req) { name, ctx =>
+                try {
+                    match name {
+                        "health" => plasma.Response.json(200, HealthStatus { status: "ok" }),
+                        "list_todos" => {
+                            let limit = plasma.Query.u64_or(ctx, "limit", 20)?
+                            let completed = plasma.Query.opt_bool(ctx, "completed")?
+                            plasma.Response.json(200, TodoStore.list(limit, completed))
+                        },
+                        "create_todo" => {
+                            let user = plasma.CurrentUser.require_user()?
+                            let input = plasma.Json.extract_strict<CreateTodo>(ctx)?
+                            let created = TodoStore.create(input.title, input.priority, user.id)
+                            plasma.Response.json(201, created)
+                        },
+                        "get_todo" => {
+                            let id = plasma.Path.u64(ctx, "id")?
+                            let .Some(todo) = TodoStore.get(id) else {
+                                fail plasma.HttpError.not_found("todo $id not found")
+                            }
+                            plasma.Response.json(200, todo)
+                        },
+                        "update_todo" => {
+                            let id = plasma.Path.u64(ctx, "id")?
+                            let patch = plasma.Json.extract_schema<UpdateTodo>(ctx)?
+                            let .Some(updated) = TodoStore.update(id, patch) else {
+                                fail plasma.HttpError.not_found("todo $id not found")
+                            }
+                            plasma.Response.json(200, updated)
+                        },
+                        "delete_todo" => {
+                            let id = plasma.Path.u64(ctx, "id")?
+                            if !TodoStore.remove(id) {
+                                fail plasma.HttpError.not_found("todo $id not found")
+                            }
+                            plasma.Response.no_content()
+                        },
+                        _ => plasma.Response.not_found("route not found"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn demo_tokens() -> (Map<str, plasma.Principal>, Map<str, plasma.Principal>) {
+    let bearer: Map<str, plasma.Principal> = Map.new()
+    bearer.insert("dev-token", plasma.Principal { id: "mo", roles: ["admin"] })
+    let keys: Map<str, plasma.Principal> = Map.new()
+    (bearer, keys)
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+    } catch {
+        err => std.sys.Stdio.eprintln("crud-todo output error: $err"),
+    }
+}
+
+/// Runs a full offline CRUD lifecycle with middleware, 422 validation, and OpenAPI 3.1 inspection.
+pub fn main() needs { std.sys.Stdio } {
+    let (bearer, keys) = demo_tokens()
+    let auth_cfg = plasma.BearerAuthConfig {
+        public_paths: ["/health", "/openapi.json", "/docs", "/redoc"],
+    }
+    let rl_cfg = plasma.RateLimitConfig { max_requests: 100, window_ms: 60_000 }
+    provide {
+        TodoStore.Memory,
+        plasma.Clock.Stepping(1_000_000, 10),
+        plasma.RequestIdGen.Counter("todo"),
+        plasma.TraceSink.Memory,
+        plasma.Auth.StaticTokens(bearer, keys),
+        TodoAppHandler,
+        plasma.Handler.RateLimit(rl_cfg),
+        plasma.Handler.Tracing,
+        plasma.Handler.BearerAuth(auth_cfg),
+        plasma.Handler.RequestId(plasma.RequestIdConfig {}),
+        plasma.Handler.Cors(plasma.CorsConfig {}),
+        plasma.Handler.ErrorHandler(plasma.ErrorConfig {}),
+    } {
+        let created = plasma.TestClient.post("/todos")
+            .bearer("dev-token")
+            .json(CreateTodo { title: "Ship Plasma v0.1", priority: 5 })
+            .send()
+        say("POST /todos -> ${created.status()} ${created.body()}")
+
+        let invalid = plasma.TestClient.post("/todos")
+            .bearer("dev-token")
+            .raw_json(r#"{"title":"x","priority":9}"#)
+            .send()
+        say("POST /todos (invalid) -> ${invalid.status()} ${invalid.body()}")
+
+        let listed = plasma.TestClient.get("/todos").bearer("dev-token").send()
+        say("GET /todos -> ${listed.status()} ${listed.body()}")
+
+        let patched = plasma.TestClient.patch("/todos/1")
+            .bearer("dev-token")
+            .raw_json(r#"{"completed":true}"#)
+            .send()
+        say("PATCH /todos/1 -> ${patched.status()} ${patched.body()}")
+
+        let deleted = plasma.TestClient.delete("/todos/1").bearer("dev-token").send()
+        say("DELETE /todos/1 -> ${deleted.status()}")
+
+        let traced = plasma.TraceSink.Read.events().len()
+        say("Trace events recorded: $traced")
+    }
+}

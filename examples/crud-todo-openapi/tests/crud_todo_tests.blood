@@ -1,0 +1,66 @@
+/// Offline tests for `crud_todo_openapi` exercising full CRUD, auth, 422, tracing, and OpenAPI 3.1.
+namespace crud_todo_openapi
+
+test "todo api enforces auth validates 422 runs full crud and records traces" {
+    let (bearer, keys) = demo_tokens()
+    let auth_cfg = plasma.BearerAuthConfig {
+        public_paths: ["/health", "/openapi.json", "/docs", "/redoc"],
+    }
+    let rl_cfg = plasma.RateLimitConfig { max_requests: 50, window_ms: 60_000 }
+    provide {
+        TodoStore.Memory,
+        plasma.Clock.Stepping(1000, 5),
+        plasma.RequestIdGen.Counter("t"),
+        plasma.TraceSink.Memory,
+        plasma.Auth.StaticTokens(bearer, keys),
+        TodoAppHandler,
+        plasma.Handler.RateLimit(rl_cfg),
+        plasma.Handler.Tracing,
+        plasma.Handler.BearerAuth(auth_cfg),
+        plasma.Handler.RequestId(plasma.RequestIdConfig {}),
+        plasma.Handler.Cors(plasma.CorsConfig {}),
+        plasma.Handler.ErrorHandler(plasma.ErrorConfig {}),
+    } {
+        assert plasma.TestClient.get("/health").send().status() == 200
+        assert plasma.TestClient.get("/todos").send().status() == 401
+
+        let bad = plasma.TestClient.post("/todos")
+            .bearer("dev-token")
+            .raw_json(r#"{"title":"x","priority":9}"#)
+            .send()
+        assert bad.status() == 422
+        let issues = bad.validation_errors()?
+        assert issues.len() == 2
+
+        let created = plasma.TestClient.post("/todos")
+            .bearer("dev-token")
+            .json(CreateTodo { title: "Write docs", priority: 4 })
+            .send()
+        assert created.status() == 201
+        let todo = created.json<Todo>()?
+        assert todo.owner == "mo"
+        assert todo.id == 1
+
+        let list_done = plasma.TestClient.get("/todos").bearer("dev-token").query("completed", "true").send()
+        assert list_done.json<TodoList>()?.total == 0
+
+        let updated = plasma.TestClient.patch("/todos/1")
+            .bearer("dev-token")
+            .raw_json(r#"{"completed":true}"#)
+            .send()
+        assert updated.status() == 200
+        assert updated.json<Todo>()?.completed
+
+        let list_done2 = plasma.TestClient.get("/todos").bearer("dev-token").query("completed", "true").send()
+        assert list_done2.json<TodoList>()?.total == 1
+
+        assert plasma.TestClient.delete("/todos/1").bearer("dev-token").send().status() == 204
+        assert plasma.TestClient.get("/todos/1").bearer("dev-token").send().status() == 404
+
+        let spec = plasma.TestClient.get("/openapi.json").send()
+        assert spec.status() == 200
+        assert spec.body().contains(r#""openapi":"3.1.0""#)
+        assert spec.body().contains(r#""/todos/{id}""#)
+        assert plasma.TraceSink.Read.events().len() >= 6
+    }
+}

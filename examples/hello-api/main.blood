@@ -1,0 +1,105 @@
+/// Minimal offline Plasma API with a Blood-native `Greeter` service, typed extractors, and OpenAPI 3.1.
+namespace hello_api
+
+/// Application service injected via Blood `needs` / `provide` (no `Depends()`).
+pub shareable service Greeter {
+    fn greet(name: str, excited: bool) -> str
+}
+
+/// Default greeting layer.
+pub layer Greeter.Friendly: Greeter {
+    fn greet(name: str, excited: bool) -> str {
+        if excited { "Hello, $name!" } else { "Hello, $name." }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Greeting {
+    pub message: str,
+}
+
+impl plasma.Schema for Greeting {
+    fn schema_name() -> str { "Greeting" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("Greeting")
+            .required_field("message", plasma.JsonSchema.string())
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EchoInput {
+    pub text: str,
+}
+
+impl plasma.Schema for EchoInput {
+    fn schema_name() -> str { "EchoInput" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("EchoInput")
+            .required_field("text", plasma.JsonSchema.string().with_min_length(1).with_max_length(120))
+    }
+}
+
+priv fn router() -> plasma.Router {
+    plasma.Router.new()
+        .with_info("Hello API", "0.1.0", "Minimal Blood-native Plasma API.")
+        .route(
+            plasma.Route.get("hello", "/hello/{name}")
+                .summary("Greet a caller by name")
+                .path_param("name", plasma.JsonSchema.string(), "Caller name")
+                .query_param("excited", plasma.JsonSchema.boolean(), false, "Add exclamation")
+                .response_typed<Greeting>(200, "Greeting response")
+                .validation_error_response()
+        )
+        .route(
+            plasma.Route.post("echo", "/echo")
+                .summary("Echo validated JSON")
+                .json_body<EchoInput>("Text to echo")
+                .response_typed<EchoInput>(200, "Echoed text")
+        )
+}
+
+priv layer AppHandler: plasma.Handler needs { Greeter } {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        router().dispatch(req) { name, ctx =>
+            try {
+                match name {
+                    "hello" => {
+                        let caller = plasma.Path.str(ctx, "name")?
+                        let excited = plasma.Query.bool_or(ctx, "excited", false)?
+                        plasma.Response.json(200, Greeting { message: Greeter.greet(caller, excited) })
+                    },
+                    "echo" => {
+                        let input = plasma.Json.extract_schema<EchoInput>(ctx)?
+                        plasma.Response.json(200, input)
+                    },
+                    _ => plasma.Response.not_found("route not found"),
+                }
+            }
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+    } catch {
+        err => std.sys.Stdio.eprintln("hello-api output error: $err"),
+    }
+}
+
+/// Runs offline requests against `hello_api` via `plasma.TestClient`.
+pub fn main() needs { std.sys.Stdio } {
+    provide { Greeter.Friendly, AppHandler } {
+        let hello = plasma.TestClient.get("/hello/Plasma").query("excited", "true").send()
+        say("GET /hello/Plasma?excited=true -> ${hello.status()} ${hello.body()}")
+
+        let echo = plasma.TestClient.post("/echo").json(EchoInput { text: "blood-native" }).send()
+        say("POST /echo -> ${echo.status()} ${echo.body()}")
+
+        let bad = plasma.TestClient.post("/echo").raw_json(r#"{"text":""}"#).send()
+        say("POST /echo (invalid) -> ${bad.status()} ${bad.body()}")
+
+        let spec = plasma.TestClient.get("/openapi.json").send()
+        say("GET /openapi.json -> ${spec.status()} (${spec.body().len()} bytes)")
+    }
+}

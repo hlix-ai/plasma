@@ -1,0 +1,46 @@
+/// Offline unit tests for Plasma's HTTP/1.1 request parser and response serializer.
+namespace plasma.serve
+
+test "http1 parser decodes valid get and post requests with content length" {
+    let get_wire = "GET /items?a=1 HTTP/1.1\r\nHost: localhost\r\nX-Test: yes\r\n\r\n"
+    let got = parse_request(std.bytes.of_str(get_wire), 1024)
+    let .Complete { req, consumed } = got else { fail plasma.HttpError.internal("expected Complete") }
+    assert consumed == get_wire.len()
+    assert req.method == .GET
+    assert req.path == "/items?a=1"
+    assert req.header("host") == .Some("localhost")
+    assert req.header("x-test") == .Some("yes")
+
+    let post_wire = "POST /todos HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"title\":\"hi\"}"
+    let post_got = parse_request(std.bytes.of_str(post_wire), 1024)
+    let .Complete { req: preq, .. } = post_got else { fail plasma.HttpError.internal("expected Complete POST") }
+    assert preq.method == .POST
+    assert preq.body == r#"{"title":"hi"}"#
+}
+
+test "http1 parser handles incomplete and invalid requests cleanly" {
+    assert parse_request(std.bytes.of_str("GET /partial HTTP/1.1\r\n"), 1024) is .Incomplete
+    assert parse_request(std.bytes.of_str("POST /x HTTP/1.1\r\nContent-Length: 10\r\n\r\nhi"), 1024) is .Incomplete
+    assert parse_request(std.bytes.of_str("BADLINE\r\n\r\n"), 1024) is .Invalid { status: 400, .. }
+    assert parse_request(std.bytes.of_str("POST /x HTTP/1.1\r\nContent-Length: 5000\r\n\r\n"), 100) is .Invalid { status: 413, .. }
+}
+
+test "http1 encoder serializes standard and chunked sse responses" {
+    let json_resp = plasma.Response.json_raw(201, r#"{"id":1}"#)
+        .with_header("x-request-id", "req-1")
+    let json_wire = encode_response(json_resp).to_str()?
+    assert json_wire.starts_with("HTTP/1.1 201 Created\r\n")
+    assert json_wire.contains("content-length: 8\r\n")
+    assert json_wire.contains("x-request-id: req-1\r\n")
+    assert json_wire.ends_with("\r\n\r\n{\"id\":1}")
+
+    let s = plasma.SseStream.new()
+    s.emit("tick", "one")
+    s.emit("tick", "two")
+    let sse_wire = encode_response(s.finish()).to_str()?
+    assert sse_wire.starts_with("HTTP/1.1 200 OK\r\n")
+    assert sse_wire.contains("transfer-encoding: chunked\r\n")
+    assert sse_wire.contains("content-type: text/event-stream; charset=utf-8\r\n")
+    assert sse_wire.contains("event: tick\ndata: one\n\n")
+    assert sse_wire.ends_with("0\r\n\r\n")
+}

@@ -1,0 +1,37 @@
+/// Offline server tests using `std.sim.NetEnv` (no real OS sockets opened).
+namespace plasma.serve
+
+priv layer EchoServerHandler: plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        plasma.Response.ok("echo:${req.path_only()}:${req.body}")
+    }
+}
+
+test "system clock layer converts monotonic nanoseconds to milliseconds" {
+    provide { std.sys.Clock.Fixed, SystemClock } {
+        assert plasma.Clock.now_ms() == 0
+    }
+}
+
+test "http1 serve_n handles a simulated loopback connection offline" {
+    let raw_req = "POST /ping HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        EchoServerHandler,
+    } {
+        let listener = listen_localhost(8080)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8080), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, std.bytes.of_str(raw_req))?
+        serve_n(listener, 1, ServerConfig { port: 8080 })?
+        let rx = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 512)?
+        let reply = rx.to_str()?
+        assert reply.starts_with("HTTP/1.1 200 OK\r\n")
+        assert reply.ends_with("echo:/ping:hello")
+    }
+}

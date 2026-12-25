@@ -1,0 +1,70 @@
+/// Native TCP server adapter serving a `plasma.Handler` over `std.sys.Net`.
+namespace plasma.serve
+
+/// Bridges `std.sys.Clock.now()` (nanoseconds) into `plasma.Clock` (milliseconds).
+pub layer SystemClock: plasma.Clock needs { std.sys.Clock } {
+    fn now_ms() -> u64 {
+        std.sys.Clock.now() / 1_000_000u64
+    }
+}
+
+/// Configuration for the native HTTP/1.1 server loop.
+@derive(Copy, Eq, Show)
+pub struct ServerConfig {
+    pub port: u16 = 8080,
+    pub max_request_bytes: u64 = 1_048_576,
+    pub read_chunk_bytes: u64 = 8_192,
+}
+
+/// Binds a loopback TCP listener on `port`.
+pub fn listen_localhost(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+}
+
+/// Reads one HTTP/1.1 request from `conn`, dispatches to `plasma.Handler`, writes the response,
+/// and closes `conn`.
+pub fn handle_connection(move conn: std.os.Fd, max_request_bytes: u64, read_chunk_bytes: u64)
+    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let resp = loop () {
+        let parsed = parse_request(buf.view_of(), max_request_bytes)
+        match parsed {
+            .Complete { req, .. } => break plasma.Handler.handle(req),
+            .Invalid { status, message } => {
+                break plasma.HttpError.custom(status, "bad_request", message).to_response()
+            },
+            .Incomplete => {
+                if buf.len() > max_request_bytes + 65_536u64 {
+                    break plasma.HttpError.payload_too_large("request exceeded size limit").to_response()
+                }
+                let got = std.sys.Net.recv_upto(conn, mut buf, read_chunk_bytes)?
+                if got == 0u64 {
+                    break plasma.HttpError.bad_request("incomplete HTTP request").to_response()
+                }
+            },
+        }
+    }
+    let wire = encode_response(resp)
+    std.sys.Net.send(conn, wire.view_of())?
+}
+
+/// Accepts and serves up to `max_requests` connections from `listener`.
+pub fn serve_n(listener: std.os.Fd, max_requests: u64, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
+    let served: u64 = 0
+    while served < max_requests {
+        let conn = std.sys.Net.accept(listener)?
+        handle_connection(move conn, config.max_request_bytes, config.read_chunk_bytes)?
+        served += 1
+    }
+}
+
+/// Accepts and serves HTTP/1.1 requests until interrupted or an accept error occurs.
+pub fn serve(listener: std.os.Fd, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
+    while true {
+        let conn = std.sys.Net.accept(listener)?
+        handle_connection(move conn, config.max_request_bytes, config.read_chunk_bytes)?
+    }
+}

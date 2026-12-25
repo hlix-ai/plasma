@@ -1,0 +1,6 @@
+/// Native HTTP/1.1 wire codec and TCP server adapter for Plasma handlers.
+Package {
+    name: "plasma.serve"
+    caps: [.Net, .Clock]
+    deps: [Dep { name: "plasma", caps: [] }]
+}

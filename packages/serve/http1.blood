@@ -1,4 +1,4 @@
-/// Pure HTTP/1.1 request parser and response serializer (including chunked streaming).
+/// Pure HTTP/1.1 request parser and response serializer (including keep-alive and chunked streaming).
 namespace plasma.serve
 
 /// Outcome of parsing an HTTP/1.1 request from a raw byte buffer.
@@ -106,8 +106,49 @@ pub fn parse_request(raw: [u8], max_bytes: u64) -> ParseOutcome {
     }
 }
 
-/// Serializes `resp` into HTTP/1.1 wire bytes, using `Transfer-Encoding: chunked` when `resp.is_stream`.
+/// Determines whether a parsed HTTP/1.x request permits persistent keep-alive per RFC 9112 §9.3.
+/// - HTTP/1.1 defaults to keep-alive unless `Connection` contains `close`.
+/// - HTTP/1.0 defaults to close unless `Connection` explicitly contains `keep-alive`.
+pub fn request_wants_keep_alive(raw: [u8], req: plasma.Request) -> bool {
+    let is_http10 = is_http_1_0_request_line(raw)
+    let has_close = false
+    let has_keep_alive = false
+    for h in req.headers {
+        if ascii_lower(h.name) == "connection" {
+            let parts = ascii_lower(h.value).split(",")
+            for p in parts {
+                let tok = p.trim()
+                if tok == "close" { has_close = true }
+                if tok == "keep-alive" { has_keep_alive = true }
+            }
+        }
+    }
+    if has_close { return false }
+    if is_http10 { return has_keep_alive }
+    true
+}
+
+/// Returns true if the response explicitly requested `Connection: close`.
+pub fn response_requests_close(resp: plasma.Response) -> bool {
+    for h in resp.headers {
+        if ascii_lower(h.name) == "connection" {
+            let parts = ascii_lower(h.value).split(",")
+            for p in parts {
+                if p.trim() == "close" { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Serializes `resp` into HTTP/1.1 wire bytes with `connection: close` (backward-compatible default).
 pub fn encode_response(resp: plasma.Response) -> std.bytes.Bytes {
+    encode_response_with_keep_alive(resp, false)
+}
+
+/// Serializes `resp` into HTTP/1.1 wire bytes, emitting `connection: keep-alive` or `connection: close`
+/// unless the handler explicitly provided a `Connection` header.
+pub fn encode_response_with_keep_alive(resp: plasma.Response, keep_alive: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(256 + resp.body.len())
     out.push_str("HTTP/1.1 ")
     out.push_u64(resp.status.to_u64())
@@ -132,10 +173,11 @@ pub fn encode_response(resp: plasma.Response) -> std.bytes.Bytes {
         out.push_str("\r\n")
     }
 
+    let conn_hdr = if keep_alive { "connection: keep-alive\r\n" } else { "connection: close\r\n" }
     let is_null_body = resp.status == 204u16 || resp.status == 304u16
     if is_null_body {
         if !has_connection {
-            out.push_str("connection: close\r\n")
+            out.push_str(conn_hdr)
         }
         out.push_str("\r\n")
         return out
@@ -146,7 +188,7 @@ pub fn encode_response(resp: plasma.Response) -> std.bytes.Bytes {
             out.push_str("transfer-encoding: chunked\r\n")
         }
         if !has_connection {
-            out.push_str("connection: close\r\n")
+            out.push_str(conn_hdr)
         }
         out.push_str("\r\n")
         if !resp.chunks.is_empty() {
@@ -171,12 +213,34 @@ pub fn encode_response(resp: plasma.Response) -> std.bytes.Bytes {
             out.push_str("\r\n")
         }
         if !has_connection {
-            out.push_str("connection: close\r\n")
+            out.push_str(conn_hdr)
         }
         out.push_str("\r\n")
         out.push_str(resp.body)
     }
     out
+}
+
+priv fn is_http_1_0_request_line(raw: [u8]) -> bool {
+    let line_end = raw.len()
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw[i] == '\r' && raw[i + 1] == '\n' {
+            line_end = i
+            break
+        }
+        i += 1
+    }
+    if line_end < 8 { return false }
+    let tail: [u8] = raw[(line_end - 8)..line_end]
+    tail[0] == 'H'
+        && tail[1] == 'T'
+        && tail[2] == 'T'
+        && tail[3] == 'P'
+        && tail[4] == '/'
+        && tail[5] == '1'
+        && tail[6] == '.'
+        && tail[7] == '0'
 }
 
 priv fn find_header_end(raw: [u8]) -> Option<u64> {

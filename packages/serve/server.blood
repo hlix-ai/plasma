@@ -1,4 +1,5 @@
-/// Native TCP server adapter serving a `plasma.Handler` over `std.sys.Net`.
+/// Native TCP server adapter serving a `plasma.Handler` over `std.sys.Net`,
+/// supporting HTTP/1.1 persistent keep-alive connections and async bounded worker-pool concurrency.
 namespace plasma.serve
 
 /// Bridges `std.sys.Clock.now()` (nanoseconds) into `plasma.Clock` (milliseconds).
@@ -8,12 +9,16 @@ pub layer SystemClock: plasma.Clock needs { std.sys.Clock } {
     }
 }
 
-/// Configuration for the native HTTP/1.1 server loop.
+/// Configuration for the native HTTP/1.1 server.
 @derive(Copy, Eq, Show)
 pub struct ServerConfig {
     pub port: u16 = 8080,
     pub max_request_bytes: u64 = 1_048_576,
     pub read_chunk_bytes: u64 = 8_192,
+    pub keep_alive: bool = true,
+    pub max_requests_per_conn: u64 = 1_000,
+    pub keep_alive_idle_ms: u64 = 15_000,
+    pub max_concurrency: u64 = 64,
 }
 
 /// Binds a loopback TCP listener on `port`.
@@ -21,35 +26,160 @@ pub fn listen_localhost(port: u16) -> std.os.Fd needs { std.sys.Net } fails { st
     std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
 }
 
+/// Advances the read cursor `head` by `consumed`, clearing or amortizing compaction of `buf`.
+priv fn advance_buffer(mut buf: std.bytes.Bytes, head: u64, consumed: u64) -> u64 {
+    let next_head = head + consumed
+    if next_head >= buf.len() {
+        buf.clear()
+        return 0u64
+    }
+    let rem = buf.len() - next_head
+    if next_head >= 4096u64 && next_head >= rem {
+        buf.copy_within(0, next_head, rem)
+        buf.truncate(rem)
+        return 0u64
+    }
+    next_head
+}
+
 /// Reads one HTTP/1.1 request from `conn`, dispatches to `plasma.Handler`, writes the response,
-/// and closes `conn`.
+/// and closes `conn` (single-request compatibility entry point).
 pub fn handle_connection(move conn: std.os.Fd, max_request_bytes: u64, read_chunk_bytes: u64)
+    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
+    handle_connection_with_config(
+        move conn,
+        ServerConfig { max_request_bytes, read_chunk_bytes, keep_alive: false },
+    )?
+}
+
+/// Serves one or more HTTP/1.1 requests over `conn` with persistent keep-alive support,
+/// reusing the read buffer across requests on the same socket.
+pub fn handle_connection_with_config(move conn: std.os.Fd, config: ServerConfig)
     needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move conn)
     let buf = std.bytes.Bytes.with_capacity(4096)
-    let resp = loop () {
-        let parsed = parse_request(buf.view_of(), max_request_bytes)
-        match parsed {
-            .Complete { req, .. } => break plasma.Handler.handle(req),
-            .Invalid { status, message } => {
-                break plasma.HttpError.custom(status, "bad_request", message).to_response()
-            },
-            .Incomplete => {
-                if buf.len() > max_request_bytes + 65_536u64 {
-                    break plasma.HttpError.payload_too_large("request exceeded size limit").to_response()
-                }
-                let got = std.sys.Net.recv_upto(conn, mut buf, read_chunk_bytes)?
-                if got == 0u64 {
-                    break plasma.HttpError.bad_request("incomplete HTTP request").to_response()
-                }
-            },
+    let head: u64 = 0
+    let served: u64 = 0
+    while true {
+        let close_after = false
+        let resp_opt: Option<plasma.Response> = loop () {
+            let unread = buf.len() - head
+            let view = buf.view_range(head, buf.len())
+            let parsed = parse_request(view, config.max_request_bytes)
+            match parsed {
+                .Complete { req, consumed } => {
+                    let wants_ka = request_wants_keep_alive(view, req)
+                    head = advance_buffer(mut buf, head, consumed)
+                    served += 1
+                    let can_ka = config.keep_alive && wants_ka && served < config.max_requests_per_conn
+                    let resp = plasma.Handler.handle(req)
+                    if !can_ka || response_requests_close(resp) {
+                        close_after = true
+                    }
+                    break .Some(resp)
+                },
+                .Invalid { status, message } => {
+                    close_after = true
+                    break .Some(plasma.HttpError.custom(status, "bad_request", message).to_response())
+                },
+                .Incomplete => {
+                    if unread > config.max_request_bytes + 65_536u64 {
+                        close_after = true
+                        break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
+                    }
+                    let got = std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
+                    if got == 0u64 {
+                        if buf.len() == head {
+                            close_after = true
+                            break .None
+                        }
+                        close_after = true
+                        break .Some(plasma.HttpError.bad_request("incomplete HTTP request").to_response())
+                    }
+                },
+            }
         }
+        let .Some(resp) = resp_opt else { break }
+        let wire = encode_response_with_keep_alive(resp, !close_after)
+        std.sys.Net.send(conn, wire.view_of())?
+        if close_after { break }
     }
-    let wire = encode_response(resp)
-    std.sys.Net.send(conn, wire.view_of())?
 }
 
-/// Accepts and serves up to `max_requests` connections from `listener`.
+/// Async version of `handle_connection_with_config` that applies `config.keep_alive_idle_ms`
+/// when waiting for subsequent requests on a persistent keep-alive socket.
+pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move conn)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let head: u64 = 0
+    let served: u64 = 0
+    while true {
+        let close_after = false
+        let resp_opt: Option<plasma.Response> = loop () {
+            let unread = buf.len() - head
+            let view = buf.view_range(head, buf.len())
+            let parsed = parse_request(view, config.max_request_bytes)
+            match parsed {
+                .Complete { req, consumed } => {
+                    let wants_ka = request_wants_keep_alive(view, req)
+                    head = advance_buffer(mut buf, head, consumed)
+                    served += 1
+                    let can_ka = config.keep_alive && wants_ka && served < config.max_requests_per_conn
+                    let resp = plasma.Handler.handle(req)
+                    if !can_ka || response_requests_close(resp) {
+                        close_after = true
+                    }
+                    break .Some(resp)
+                },
+                .Invalid { status, message } => {
+                    close_after = true
+                    break .Some(plasma.HttpError.custom(status, "bad_request", message).to_response())
+                },
+                .Incomplete => {
+                    if unread > config.max_request_bytes + 65_536u64 {
+                        close_after = true
+                        break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
+                    }
+                    let got = if served > 0 && unread == 0 && config.keep_alive_idle_ms > 0 {
+                        let chunk = try {
+                            with_timeout(std.time.millis(config.keep_alive_idle_ms.to_i64())) {
+                                let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
+                                let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
+                                tmp
+                            }
+                        } catch {
+                            std.tasks.Timeout => std.bytes.Bytes.with_capacity(0),
+                            _ => ?,
+                        }
+                        let n = chunk.len()
+                        if n > 0 {
+                            buf.push_bytes(chunk.view_of())
+                        }
+                        n
+                    } else {
+                        std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
+                    }
+                    if got == 0u64 {
+                        if buf.len() == head {
+                            close_after = true
+                            break .None
+                        }
+                        close_after = true
+                        break .Some(plasma.HttpError.bad_request("incomplete HTTP request").to_response())
+                    }
+                },
+            }
+        }
+        let .Some(resp) = resp_opt else { break }
+        let wire = encode_response_with_keep_alive(resp, !close_after)
+        std.sys.Net.send(conn, wire.view_of())?
+        if close_after { break }
+    }
+}
+
+/// Accepts and serves up to `max_requests` connections sequentially from `listener`
+/// (deterministic single-threaded helper ideal for offline `std.sim.NetEnv` tests).
 pub fn serve_n(listener: std.os.Fd, max_requests: u64, config: ServerConfig)
     needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
     let served: u64 = 0
@@ -60,11 +190,83 @@ pub fn serve_n(listener: std.os.Fd, max_requests: u64, config: ServerConfig)
     }
 }
 
-/// Accepts and serves HTTP/1.1 requests until interrupted or an accept error occurs.
+/// Accepts and serves HTTP/1.1 connections sequentially until interrupted or an accept error occurs.
 pub fn serve(listener: std.os.Fd, config: ServerConfig)
     needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
     while true {
         let conn = std.sys.Net.accept(listener)?
-        handle_connection(move conn, config.max_request_bytes, config.read_chunk_bytes)?
+        let _ok = try {
+            handle_connection_with_config(move conn, config)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+priv fn worker_count(config: ServerConfig) -> u64 {
+    if config.max_concurrency == 0 { 1u64 } else { config.max_concurrency }
+}
+
+/// Accepts and serves up to `max_connections` concurrent HTTP/1.1 keep-alive connections
+/// using structured async tasks (`std.tasks.Tasks`, bounded by `config.max_concurrency`).
+pub fn serve_n_async(listener: std.os.Fd, max_connections: u64, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } {
+    let workers = worker_count(config)
+    let actual_workers = if workers > max_connections { max_connections } else { workers }
+    if actual_workers == 0 { return }
+    let claimed = std.sync.Atomic.new(0u64)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..actual_workers {
+            let t = fork {
+                while true {
+                    let slot = claimed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    if slot >= max_connections { break }
+                    let conn = try { std.sys.Net.accept(listener)? } catch {
+                        std.sys.IoError { .. } => break,
+                    }
+                    let _ok = try {
+                        handle_connection_async(move conn, config)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+            }
+            handles.push(move t)
+        }
+        std.Vec.drain_with(move handles) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+/// Accepts and serves HTTP/1.1 persistent keep-alive connections concurrently across a bounded
+/// async worker pool (`config.max_concurrency` workers accepting in parallel on `listener`).
+pub fn serve_async(listener: std.os.Fd, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } {
+    let workers = worker_count(config)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers {
+            let t = fork {
+                while true {
+                    let conn = try { std.sys.Net.accept(listener)? } catch {
+                        std.sys.IoError { .. } => break,
+                    }
+                    let _ok = try {
+                        handle_connection_async(move conn, config)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+            }
+            handles.push(move t)
+        }
+        std.Vec.drain_with(move handles) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
     }
 }

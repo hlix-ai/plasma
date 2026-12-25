@@ -35,3 +35,88 @@ test "http1 serve_n handles a simulated loopback connection offline" {
         assert reply.ends_with("echo:/ping:hello")
     }
 }
+
+test "http1 request_wants_keep_alive follows RFC 9112 version and Connection semantics" {
+    let r11 = "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    let .Complete { req: req11, .. } = parse_request(std.bytes.of_str(r11).view_of(), 1024) else {
+        assert false
+        return
+    }
+    assert request_wants_keep_alive(std.bytes.of_str(r11).view_of(), req11)
+
+    let r11_close = "GET /a HTTP/1.1\r\nConnection: close\r\n\r\n"
+    let .Complete { req: req11c, .. } = parse_request(std.bytes.of_str(r11_close).view_of(), 1024) else {
+        assert false
+        return
+    }
+    assert !request_wants_keep_alive(std.bytes.of_str(r11_close).view_of(), req11c)
+
+    let r10 = "GET /a HTTP/1.0\r\n\r\n"
+    let .Complete { req: req10, .. } = parse_request(std.bytes.of_str(r10).view_of(), 1024) else {
+        assert false
+        return
+    }
+    assert !request_wants_keep_alive(std.bytes.of_str(r10).view_of(), req10)
+
+    let r10_ka = "GET /a HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"
+    let .Complete { req: req10k, .. } = parse_request(std.bytes.of_str(r10_ka).view_of(), 1024) else {
+        assert false
+        return
+    }
+    assert request_wants_keep_alive(std.bytes.of_str(r10_ka).view_of(), req10k)
+}
+
+test "http1 keep-alive serves multiple pipelined requests on one socket and closes on Connection: close" {
+    let pipelined = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /second HTTP/1.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        EchoServerHandler,
+    } {
+        let listener = listen_localhost(8081)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8081), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, std.bytes.of_str(pipelined))?
+        let conn = std.sys.Net.accept(listener)?
+        handle_connection_with_config(move conn, ServerConfig { port: 8081, keep_alive: true })?
+        let rx = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 1024)?
+        let reply = rx.to_str()?
+        assert reply.contains("connection: keep-alive\r\n")
+        assert reply.contains("echo:/first:")
+        assert reply.contains("connection: close\r\n")
+        assert reply.ends_with("echo:/second:ok")
+    }
+}
+
+test "http1 serve_n_async handles multiple connections via structured async tasks" {
+    let req1 = "GET /one HTTP/1.1\r\nConnection: close\r\n\r\n"
+    let req2 = "GET /two HTTP/1.1\r\nConnection: close\r\n\r\n"
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.tasks.PoolTasks,
+        EchoServerHandler,
+    } {
+        let listener = listen_localhost(8082)?
+        defer std.sys.Net.close_quiet(move listener)
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(8082), .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(8082), .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        std.sys.Net.send(c1, std.bytes.of_str(req1))?
+        std.sys.Net.send(c2, std.bytes.of_str(req2))?
+        serve_n_async(listener, 2, ServerConfig { port: 8082, keep_alive: true, max_concurrency: 4 })
+        let rx1 = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(c1, mut rx1, 512)?
+        let rx2 = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(c2, mut rx2, 512)?
+        assert rx1.to_str()?.ends_with("echo:/one:")
+        assert rx2.to_str()?.ends_with("echo:/two:")
+    }
+}

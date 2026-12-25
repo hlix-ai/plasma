@@ -1,0 +1,6 @@
+/// Serverless and Cloudflare Workers edge adapter for Plasma handlers.
+Package {
+    name: "plasma.workers"
+    caps: []
+    deps: [Dep { name: "plasma", caps: [] }]
+}

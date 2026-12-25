@@ -1,0 +1,54 @@
+/// Unit tests for the pure `plasma.workers` edge bridge.
+namespace plasma.workers
+
+priv layer EdgeTestHandler: plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        match req.path_only() {
+            "/health" => plasma.Response.json_raw(200, r#"{"status":"ok"}"#),
+            "/events" => {
+                let s = plasma.SseStream.new()
+                s.emit_with_id("1", "ping", "alpha")
+                s.emit_with_id("2", "ping", "beta")
+                s.finish()
+            },
+            _ => plasma.Response.not_found("missing"),
+        }
+    }
+}
+
+test "edge bridge emits json envelope for buffered responses" {
+    let req_json = std.json.encode(plasma.Request.new(.GET, "/health"))
+    provide { EdgeTestHandler, EdgeSink.Memory } {
+        let status = handle_json_request(req_json)
+        assert status == 200
+        let .Some(raw) = EdgeSink.Read.response_payload() else { fail plasma.HttpError.internal("missing envelope") }
+        let env = std.json.decode<ResponseEnvelope>(raw)?
+        assert env.status == 200
+        assert !env.is_stream
+        assert env.body == r#"{"status":"ok"}"#
+        assert EdgeSink.Read.emitted_chunks().is_empty()
+    }
+}
+
+test "edge bridge streams chunks for sse responses" {
+    let req_json = std.json.encode(plasma.Request.new(.GET, "/events"))
+    provide { EdgeTestHandler, EdgeSink.Memory } {
+        let status = handle_json_request(req_json)
+        assert status == 200
+        let .Some(raw) = EdgeSink.Read.response_payload() else { fail plasma.HttpError.internal("missing envelope") }
+        let env = std.json.decode<ResponseEnvelope>(raw)?
+        assert env.is_stream
+        assert env.body.is_empty()
+        let chunks = EdgeSink.Read.emitted_chunks()
+        assert chunks.len() == 2
+        assert chunks[0].contains("data: alpha")
+        assert chunks[1].contains("data: beta")
+    }
+}
+
+test "edge bridge returns 400 on malformed request json" {
+    provide { EdgeTestHandler, EdgeSink.Memory } {
+        let status = handle_json_request("{invalid")
+        assert status == 400
+    }
+}

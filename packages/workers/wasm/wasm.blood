@@ -1,0 +1,212 @@
+/// WebAssembly exports and demo edge Plasma API for Cloudflare Workers.
+namespace plasma.workers.wasm
+
+/// Host functions implemented by the Cloudflare Workers JS runtime.
+pub shareable extern service Js {
+    fn emit_response(data: [u8]) = "plasma_emit_response";
+    fn emit_chunk(data: [u8]) = "plasma_emit_chunk";
+    fn now_ms() -> u64 = "plasma_now_ms";
+}
+
+/// Adapts `Js` host callbacks to `plasma.workers.EdgeSink`.
+priv layer JsEdgeSink: plasma.workers.EdgeSink needs { Js } {
+    fn emit_response(payload: str) {
+        Js.emit_response(std.bytes.of_str(payload))
+    }
+    fn emit_chunk(chunk: str) {
+        Js.emit_chunk(std.bytes.of_str(chunk))
+    }
+}
+
+/// Adapts `Js.now_ms` to `plasma.Clock`.
+priv layer JsClock: plasma.Clock needs { Js } {
+    fn now_ms() -> u64 {
+        Js.now_ms()
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct EdgeHealth {
+    status: str,
+    runtime: str,
+}
+
+impl plasma.Schema for EdgeHealth {
+    fn schema_name() -> str { "EdgeHealth" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("EdgeHealth")
+            .required_field("status", plasma.JsonSchema.string())
+            .required_field("runtime", plasma.JsonSchema.string())
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct EdgeItemInput {
+    name: str,
+    qty: i64,
+}
+
+impl plasma.Schema for EdgeItemInput {
+    fn schema_name() -> str { "EdgeItemInput" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("EdgeItemInput")
+            .required_field("name", plasma.JsonSchema.string().with_min_length(2).with_max_length(64))
+            .required_field("qty", plasma.JsonSchema.integer().with_minimum(1).with_maximum(1000))
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct EdgeItem {
+    id: u64,
+    name: str,
+    qty: i64,
+    created_by: str,
+}
+
+impl plasma.Schema for EdgeItem {
+    fn schema_name() -> str { "EdgeItem" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("EdgeItem")
+            .required_field("id", plasma.JsonSchema.integer().with_format("uint64"))
+            .required_field("name", plasma.JsonSchema.string())
+            .required_field("qty", plasma.JsonSchema.integer())
+            .required_field("created_by", plasma.JsonSchema.string())
+    }
+}
+
+priv fn edge_router() -> plasma.Router {
+    plasma.Router.new()
+        .with_info("Plasma Edge API", "0.1.0", "Blood-native Plasma API running on Cloudflare Workers (Wasm).")
+        .with_tag("edge", "Edge demo routes")
+        .with_bearer_auth("bearerAuth", "Demo bearer token (`demo-token`)")
+        .route(
+            plasma.Route.get("health", "/health")
+                .summary("Health check")
+                .tag("edge")
+                .response_typed<EdgeHealth>(200, "Edge service is healthy")
+        )
+        .route(
+            plasma.Route.post("create_item", "/items")
+                .summary("Create item")
+                .tag("edge")
+                .security("bearerAuth")
+                .json_body<EdgeItemInput>("Item payload")
+                .response_typed<EdgeItem>(201, "Created item")
+        )
+        .route(
+            plasma.Route.get("get_item", "/items/{id}")
+                .summary("Get item by ID")
+                .tag("edge")
+                .path_param("id", plasma.JsonSchema.integer().with_format("uint64"), "Item ID")
+                .response_typed<EdgeItem>(200, "Item")
+                .validation_error_response()
+        )
+        .route(
+            plasma.Route.get("events", "/events")
+                .summary("Stream edge SSE events")
+                .tag("edge")
+                .response_sse("Server-Sent Events stream")
+        )
+}
+
+priv layer EdgeAppHandler: plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        let router = edge_router()
+        provide { plasma.RequestScope(req) } {
+            router.dispatch(req) { name, ctx =>
+                try {
+                    match name {
+                        "health" => plasma.Response.json(200, EdgeHealth { status: "ok", runtime: "wasm32" }),
+                        "create_item" => {
+                            let user = plasma.CurrentUser.require_user()?
+                            let input = plasma.Json.extract_schema<EdgeItemInput>(ctx)?
+                            plasma.Response.json(201, EdgeItem {
+                                id: 1,
+                                name: input.name,
+                                qty: input.qty,
+                                created_by: user.id,
+                            })
+                        },
+                        "get_item" => {
+                            let id = plasma.Path.u64(ctx, "id")?
+                            plasma.Response.json(200, EdgeItem {
+                                id,
+                                name: "edge-item-$id",
+                                qty: 1,
+                                created_by: "system",
+                            })
+                        },
+                        "events" => {
+                            let s = plasma.SseStream.new()
+                            s.retry(1000)
+                            s.emit_with_id("1", "edge", "hello")
+                            s.emit_with_id("2", "edge", "world")
+                            s.finish()
+                        },
+                        _ => plasma.Response.not_found("unknown route"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn make_demo_tokens() -> (Map<str, plasma.Principal>, Map<str, plasma.Principal>) {
+    let bearer: Map<str, plasma.Principal> = Map.new()
+    bearer.insert("demo-token", plasma.Principal { id: "edge-user", roles: ["user"] })
+    let keys: Map<str, plasma.Principal> = Map.new()
+    (bearer, keys)
+}
+
+priv fn dispatch_edge_json(req_json: str) -> u16 needs { plasma.workers.EdgeSink, plasma.Clock } {
+    let (bearer, keys) = make_demo_tokens()
+    let auth_cfg = plasma.BearerAuthConfig {
+        public_paths: ["/health", "/events", "/items/*", "/openapi.json", "/docs", "/redoc"],
+    }
+    let cors_cfg = plasma.CorsConfig {}
+    let req_id_cfg = plasma.RequestIdConfig {}
+    provide {
+        plasma.Auth.StaticTokens(bearer, keys),
+        plasma.RequestIdGen.Counter("edge"),
+        plasma.TraceSink.Null,
+        EdgeAppHandler,
+        plasma.Handler.Tracing,
+        plasma.Handler.BearerAuth(auth_cfg),
+        plasma.Handler.RequestId(req_id_cfg),
+        plasma.Handler.Cors(cors_cfg),
+        plasma.Handler.ErrorHandler(plasma.ErrorConfig {}),
+    } {
+        plasma.workers.handle_json_request(req_json)
+    }
+}
+
+/// Offline self-check exported for Worker `/probe` verification. Returns OpenAPI JSON length (> 0).
+@export("plasma_probe")
+pub fn probe() -> u32 {
+    let spec_len = edge_router().openapi_json().len()
+    let req_json = std.json.encode(plasma.Request.new(.GET, "/health"))
+    provide { plasma.workers.EdgeSink.Memory, plasma.Clock.Fixed(1000) } {
+        let status = dispatch_edge_json(req_json)
+        if status == 200u16 { spec_len.to_u32() } else { 0u32 }
+    }
+}
+
+/// Dispatches a UTF-8 JSON `plasma.Request` through the Plasma edge handler stack.
+@export("plasma_handle")
+pub fn handle_request(req_bytes: [u8]) -> u32 needs { Js } {
+    let raw: Result<str, std.Malformed> = try { std.text.from_utf8_slice(req_bytes)? }
+    provide { JsEdgeSink, JsClock } {
+        match move raw {
+            .Ok(text) => dispatch_edge_json(text).to_u32(),
+            .Err(_) => {
+                let env = plasma.workers.ResponseEnvelope {
+                    status: 400,
+                    headers: [plasma.Header { name: "content-type", value: "application/json" }],
+                    body: r#"{"error":{"code":"bad_request","message":"request is not valid UTF-8","status":400}}"#,
+                }
+                plasma.workers.EdgeSink.emit_response(std.json.encode(env))
+                400u32
+            },
+        }
+    }
+}

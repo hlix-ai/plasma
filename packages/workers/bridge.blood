@@ -1,0 +1,70 @@
+/// Pure JSON request/response bridge for serverless and Cloudflare Workers edge hosts.
+namespace plasma.workers
+
+/// Metadata envelope emitted to the edge host before any streamed body chunks.
+@derive(Eq, Show, std.Json)
+pub struct ResponseEnvelope {
+    pub status: u16,
+    pub headers: Vec<plasma.Header> = [],
+    pub body: str = "",
+    pub is_stream: bool = false,
+}
+
+/// Sink implemented by edge hosts (Cloudflare Workers JS or in-memory tests).
+pub shareable service EdgeSink {
+    fn emit_response(payload: str)
+    fn emit_chunk(chunk: str)
+}
+
+/// Read side of `EdgeSink.Memory` for offline assertions.
+pub shareable service EdgeSink.Read {
+    fn response_payload() -> Option<str>
+    fn emitted_chunks() -> Vec<str>
+}
+
+/// In-memory `EdgeSink` capturing envelopes and streamed chunks for tests.
+pub layer EdgeSink.Memory: EdgeSink, EdgeSink.Read {
+    let saved_resp: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(.None)
+    let saved_chunks: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn emit_response(payload: str) {
+        saved_resp.with { mut slot => slot = .Some(payload.clone()) }
+    }
+    fn emit_chunk(chunk: str) {
+        saved_chunks.with { mut list => list.push(chunk.clone()) }
+    }
+    fn response_payload() -> Option<str> {
+        saved_resp.with { slot => slot.clone() }
+    }
+    fn emitted_chunks() -> Vec<str> {
+        saved_chunks.with { list => list.clone() }
+    }
+}
+
+/// Decodes a JSON `plasma.Request`, invokes `plasma.Handler.handle`, emits the response envelope
+/// (plus chunks for streaming/SSE responses) through `EdgeSink`, and returns the HTTP status code.
+pub fn handle_json_request(req_json: str) -> u16 needs { plasma.Handler, EdgeSink } {
+    let decoded: Result<plasma.Request, std.json.Bad> = try {
+        std.json.decode<plasma.Request>(req_json)?
+    }
+    let resp = match move decoded {
+        .Ok(req) => plasma.Handler.handle(req),
+        .Err(bad) => plasma.HttpError.bad_request("invalid request envelope: $bad").to_response(),
+    }
+    let env = ResponseEnvelope {
+        status: resp.status,
+        headers: resp.headers.clone(),
+        body: if resp.is_stream { "" } else { resp.body.clone() },
+        is_stream: resp.is_stream,
+    }
+    EdgeSink.emit_response(std.json.encode(env))
+    if resp.is_stream {
+        if !resp.chunks.is_empty() {
+            for chunk in resp.chunks {
+                EdgeSink.emit_chunk(chunk)
+            }
+        } else if !resp.body.is_empty() {
+            EdgeSink.emit_chunk(resp.body)
+        }
+    }
+    resp.status
+}

@@ -1,0 +1,247 @@
+/// Blood-native services and request-scoped context for Plasma.
+/// Replaces FastAPI's `Depends()` and `dependency_overrides` with typed `needs` / `provide`.
+namespace plasma
+
+/// Core HTTP handler service. Middleware wraps this via `layer Handler.<Name>: Handler needs { Handler, ... }`.
+pub shareable service Handler {
+    fn handle(req: Request) -> Response
+}
+
+/// Wall/monotonic millisecond clock service for tracing and rate limiting.
+pub shareable service Clock {
+    fn now_ms() -> u64
+}
+
+/// Constant clock layer for deterministic offline tests.
+pub layer Clock.Fixed(now_ms: u64): Clock {
+    fn now_ms() -> u64 { now_ms }
+}
+
+/// Monotonic stepping clock layer for rate-limit and duration tests.
+pub layer Clock.Stepping(start_ms: u64, step_ms: u64): Clock {
+    let next: std.sync.Mutex<u64> = std.sync.Mutex.new(start_ms)
+    fn now_ms() -> u64 {
+        next.with { mut cur =>
+            let value = cur
+            cur += step_ms
+            value
+        }
+    }
+}
+
+/// Request ID generator service.
+pub shareable service RequestIdGen {
+    fn next_id() -> str
+}
+
+/// Deterministic counter-based request ID generator (`<prefix>-1`, `<prefix>-2`, ...).
+pub layer RequestIdGen.Counter(prefix: str): RequestIdGen {
+    let seq: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn next_id() -> str {
+        let n = seq.with { mut cur =>
+            cur += 1
+            cur
+        }
+        "$prefix-$n"
+    }
+}
+
+/// Constant request ID generator for tests.
+pub layer RequestIdGen.Fixed(id: str): RequestIdGen {
+    fn next_id() -> str { id.clone() }
+}
+
+/// Structured trace event emitted by `Handler.Tracing`.
+@derive(Eq, Show, std.Json)
+pub struct TraceEvent {
+    pub method: str,
+    pub path: str,
+    pub status: u16,
+    pub duration_ms: u64,
+    pub request_id: str,
+    pub user_id: str,
+    pub trace_parent: str,
+}
+
+/// Receives request trace events emitted by `Handler.Tracing`.
+pub shareable service TraceSink {
+    fn record(ev: TraceEvent)
+}
+
+/// Read side of the in-memory `TraceSink.Memory` layer.
+pub shareable service TraceSink.Read {
+    fn events() -> Vec<TraceEvent>
+}
+
+/// No-op trace sink for deployments that disable tracing.
+pub layer TraceSink.Null: TraceSink {
+    fn record(_ev: TraceEvent) {}
+}
+
+/// In-memory trace sink capturing emitted events for offline assertions.
+pub layer TraceSink.Memory: TraceSink, TraceSink.Read {
+    let items: std.sync.Mutex<Vec<TraceEvent>> = std.sync.Mutex.new([])
+    fn record(ev: TraceEvent) {
+        items.with { mut list => list.push(ev.clone()) }
+    }
+    fn events() -> Vec<TraceEvent> {
+        items.with { list => list.clone() }
+    }
+}
+
+/// Authentication and authorization failure reasons.
+@derive(Eq, Show)
+pub enum AuthError {
+    Missing,
+    Invalid { why: str },
+    Forbidden { why: str },
+}
+
+/// Token and API-key verification service used by auth middleware.
+pub shareable service Auth {
+    fn verify_bearer(token: str) -> Principal fails { AuthError }
+    fn verify_api_key(key: str) -> Principal fails { AuthError }
+}
+
+/// Accepts any non-empty bearer token or API key as `Principal { id }`.
+pub layer Auth.AllowAll(id: str): Auth {
+    fn verify_bearer(_token: str) -> Principal fails { AuthError } {
+        Principal { id: id.clone() }
+    }
+    fn verify_api_key(_key: str) -> Principal fails { AuthError } {
+        Principal { id: id.clone() }
+    }
+}
+
+/// Validates bearer tokens and API keys against static lookup tables.
+pub layer Auth.StaticTokens(bearer: Map<str, Principal>, api_keys: Map<str, Principal>): Auth {
+    fn verify_bearer(token: str) -> Principal fails { AuthError } {
+        if token.is_empty() { fail AuthError.Invalid { why: "empty bearer token" } }
+        let .Some(p) = bearer.get_cloned(token) else {
+            fail AuthError.Invalid { why: "unknown bearer token" }
+        }
+        p
+    }
+    fn verify_api_key(key: str) -> Principal fails { AuthError } {
+        if key.is_empty() { fail AuthError.Invalid { why: "empty api key" } }
+        let .Some(p) = api_keys.get_cloned(key) else {
+            fail AuthError.Invalid { why: "unknown api key" }
+        }
+        p
+    }
+}
+
+/// Backing store for server-side sessions used by `Handler.Session`.
+pub shareable service SessionStore {
+    fn load_session(id: str) -> Option<Session>
+    fn save_session(s: Session)
+    fn delete_session(id: str)
+}
+
+/// In-memory session store safe for concurrent use and offline testing.
+pub layer SessionStore.Memory: SessionStore {
+    let sessions: std.sync.Mutex<Map<str, Session>> = std.sync.Mutex.new(Map.new())
+    fn load_session(id: str) -> Option<Session> {
+        sessions.with { map => map.get_cloned(id) }
+    }
+    fn save_session(s: Session) {
+        let id = s.id.clone()
+        sessions.with { mut map => map.insert(id, s.clone()) }
+    }
+    fn delete_session(id: str) {
+        sessions.with { mut map =>
+            let _ = map.remove(id)
+        }
+    }
+}
+
+/// Request-scoped authenticated user context populated by auth middleware and `RequestScope`.
+pub shareable service CurrentUser {
+    fn user() -> Option<Principal>
+    fn require_user() -> Principal fails { HttpError }
+    fn require_role(role: str) -> Principal fails { HttpError }
+}
+
+/// Request-scoped session context populated by session middleware and `RequestScope`.
+pub shareable service CurrentSession {
+    fn session() -> Option<Session>
+    fn session_get(key: str) -> Option<str>
+}
+
+/// Request-scoped metadata context populated by `RequestScope`.
+pub shareable service CurrentRequest {
+    fn request_id() -> str
+    fn request_method() -> Method
+    fn request_path() -> str
+}
+
+/// Provides `CurrentUser`, `CurrentSession`, and `CurrentRequest` for a single request.
+pub layer RequestScope(req: Request): CurrentUser, CurrentSession, CurrentRequest {
+    fn user() -> Option<Principal> {
+        req.principal.clone()
+    }
+    fn require_user() -> Principal fails { HttpError } {
+        let .Some(p) = req.principal.clone() else {
+            fail HttpError.unauthorized("authentication required")
+        }
+        p
+    }
+    fn require_role(role: str) -> Principal fails { HttpError } {
+        let .Some(p) = req.principal.clone() else {
+            fail HttpError.unauthorized("authentication required")
+        }
+        if !p.has_role(role) {
+            fail HttpError.forbidden("missing required role: $role")
+        }
+        p
+    }
+    fn session() -> Option<Session> {
+        req.session.clone()
+    }
+    fn session_get(key: str) -> Option<str> {
+        if req.session is .Some(s) {
+            s.get(key)
+        } else {
+            .None
+        }
+    }
+    fn request_id() -> str { req.request_id.clone() }
+    fn request_method() -> Method { req.method }
+    fn request_path() -> str { req.path.clone() }
+}
+
+/// Unit-test helper providing a fixed authenticated user.
+pub layer CurrentUser.Fixed(principal: Principal): CurrentUser {
+    fn user() -> Option<Principal> { .Some(principal.clone()) }
+    fn require_user() -> Principal fails { HttpError } { principal.clone() }
+    fn require_role(role: str) -> Principal fails { HttpError } {
+        if !principal.has_role(role) {
+            fail HttpError.forbidden("missing required role: $role")
+        }
+        principal.clone()
+    }
+}
+
+/// Unit-test helper providing an anonymous (unauthenticated) user context.
+pub layer CurrentUser.Anonymous: CurrentUser {
+    fn user() -> Option<Principal> { .None }
+    fn require_user() -> Principal fails { HttpError } {
+        fail HttpError.unauthorized("authentication required")
+    }
+    fn require_role(_role: str) -> Principal fails { HttpError } {
+        fail HttpError.unauthorized("authentication required")
+    }
+}
+
+/// Unit-test helper providing a fixed session.
+pub layer CurrentSession.Fixed(session: Session): CurrentSession {
+    fn session() -> Option<Session> { .Some(session.clone()) }
+    fn session_get(key: str) -> Option<str> { session.get(key) }
+}
+
+/// Unit-test helper providing fixed request metadata.
+pub layer CurrentRequest.Fixed(id: str, method: Method, path: str): CurrentRequest {
+    fn request_id() -> str { id.clone() }
+    fn request_method() -> Method { method }
+    fn request_path() -> str { path.clone() }
+}

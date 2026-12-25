@@ -1,0 +1,892 @@
+/// OpenAPI 3.1.0 / JSON Schema Draft 2020-12 model, validation, spec generation,
+/// and built-in `/docs` (Swagger UI) and `/redoc` HTML renderers.
+namespace plasma
+
+/// A named property on an object `JsonSchema`.
+@derive(Eq, Show)
+pub struct SchemaProperty {
+    pub name: str,
+    pub schema: JsonSchema,
+    pub required: bool = true,
+}
+
+/// JSON Schema (Draft 2020-12 / OpenAPI 3.1.0) description of a Blood type.
+@derive(Eq, Show)
+pub struct JsonSchema {
+    pub kind: str,
+    pub name: str = "",
+    pub ref_name: str = "",
+    pub nullable: bool = false,
+    pub format: str = "",
+    pub description: str = "",
+    pub example: str = "",
+    pub default_json: str = "",
+    pub min_length: Option<u64> = .None,
+    pub max_length: Option<u64> = .None,
+    pub minimum: Option<i64> = .None,
+    pub maximum: Option<i64> = .None,
+    pub min_items: Option<u64> = .None,
+    pub max_items: Option<u64> = .None,
+    pub pattern: str = "",
+    pub enum_values: Vec<str> = [],
+    pub items: Vec<JsonSchema> = [],
+    pub properties: Vec<SchemaProperty> = [],
+    pub additional_properties: Vec<JsonSchema> = [],
+}
+
+/// Trait implemented by Blood types that expose an OpenAPI 3.1 / JSON Schema description.
+pub trait Schema {
+    fn schema_name() -> str
+    fn json_schema() -> JsonSchema
+}
+
+impl Schema for str {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.string() }
+}
+
+impl Schema for bool {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.boolean() }
+}
+
+impl Schema for u8 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_minimum(0).with_maximum(255) }
+}
+
+impl Schema for u16 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_minimum(0).with_maximum(65535) }
+}
+
+impl Schema for u32 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_format("uint32").with_minimum(0) }
+}
+
+impl Schema for u64 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_format("uint64").with_minimum(0) }
+}
+
+impl Schema for i8 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_minimum(-128).with_maximum(127) }
+}
+
+impl Schema for i16 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_minimum(-32768).with_maximum(32767) }
+}
+
+impl Schema for i32 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_format("int32") }
+}
+
+impl Schema for i64 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.integer().with_format("int64") }
+}
+
+impl Schema for f32 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.number().with_format("float") }
+}
+
+impl Schema for f64 {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.number().with_format("double") }
+}
+
+impl<T: Schema> Schema for Vec<T> {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.array(T.json_schema()) }
+}
+
+impl<T: Schema> Schema for Option<T> {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.nullable(T.json_schema()) }
+}
+
+impl<T: Schema> Schema for Map<str, T> {
+    fn schema_name() -> str { "" }
+    fn json_schema() -> JsonSchema { JsonSchema.map_of(T.json_schema()) }
+}
+
+/// Returns a `"string"` schema.
+pub fn JsonSchema.string() -> JsonSchema {
+    JsonSchema { kind: "string" }
+}
+
+/// Returns an `"integer"` schema.
+pub fn JsonSchema.integer() -> JsonSchema {
+    JsonSchema { kind: "integer" }
+}
+
+/// Returns a `"number"` schema.
+pub fn JsonSchema.number() -> JsonSchema {
+    JsonSchema { kind: "number" }
+}
+
+/// Returns a `"boolean"` schema.
+pub fn JsonSchema.boolean() -> JsonSchema {
+    JsonSchema { kind: "boolean" }
+}
+
+/// Returns a `"null"` schema.
+pub fn JsonSchema.null() -> JsonSchema {
+    JsonSchema { kind: "null" }
+}
+
+/// Returns an `"any"` (unconstrained) schema.
+pub fn JsonSchema.any() -> JsonSchema {
+    JsonSchema { kind: "any" }
+}
+
+/// Returns an `"array"` schema with item schema `item`.
+pub fn JsonSchema.array(move item: JsonSchema) -> JsonSchema {
+    JsonSchema { kind: "array", items: [move item] }
+}
+
+/// Returns a named `"object"` schema. Pass `""` for inline anonymous objects.
+pub fn JsonSchema.object(name: str) -> JsonSchema {
+    JsonSchema { kind: "object", name: name.clone() }
+}
+
+/// Returns an `"object"` schema with `additionalProperties` typed as `value_schema`.
+pub fn JsonSchema.map_of(move value_schema: JsonSchema) -> JsonSchema {
+    JsonSchema { kind: "object", additional_properties: [move value_schema] }
+}
+
+/// Returns a named string enum schema.
+pub fn JsonSchema.enum_str(name: str, move values: Vec<str>) -> JsonSchema {
+    JsonSchema { kind: "string", name: name.clone(), enum_values: move values }
+}
+
+/// Returns a `$ref` schema pointing to `#/components/schemas/<name>`.
+pub fn JsonSchema.ref_to(name: str) -> JsonSchema {
+    JsonSchema { kind: "ref", ref_name: name.clone() }
+}
+
+/// Marks `inner` as nullable (`type: ["<kind>", "null"]` in OpenAPI 3.1).
+pub fn JsonSchema.nullable(move inner: JsonSchema) -> JsonSchema {
+    JsonSchema { nullable: true, ..inner }
+}
+
+/// Appends a required property to an object schema.
+pub fn JsonSchema.required_field(move s: JsonSchema, name: str, move schema: JsonSchema) -> JsonSchema {
+    let props = s.properties
+    props.push(SchemaProperty { name: name.clone(), schema: move schema, required: true })
+    JsonSchema { properties: move props, ..s }
+}
+
+/// Appends an optional property to an object schema.
+pub fn JsonSchema.optional_field(move s: JsonSchema, name: str, move schema: JsonSchema) -> JsonSchema {
+    let props = s.properties
+    props.push(SchemaProperty { name: name.clone(), schema: move schema, required: false })
+    JsonSchema { properties: move props, ..s }
+}
+
+/// Sets the schema description.
+pub fn JsonSchema.with_description(move s: JsonSchema, description: str) -> JsonSchema {
+    JsonSchema { description: description.clone(), ..s }
+}
+
+/// Sets the JSON Schema `format` keyword.
+pub fn JsonSchema.with_format(move s: JsonSchema, format: str) -> JsonSchema {
+    JsonSchema { format: format.clone(), ..s }
+}
+
+/// Sets the schema example string.
+pub fn JsonSchema.with_example(move s: JsonSchema, example: str) -> JsonSchema {
+    JsonSchema { example: example.clone(), ..s }
+}
+
+/// Sets a raw JSON default value literal.
+pub fn JsonSchema.with_default_json(move s: JsonSchema, default_json: str) -> JsonSchema {
+    JsonSchema { default_json: default_json.clone(), ..s }
+}
+
+/// Sets `minLength`.
+pub fn JsonSchema.with_min_length(move s: JsonSchema, n: u64) -> JsonSchema {
+    JsonSchema { min_length: .Some(n), ..s }
+}
+
+/// Sets `maxLength`.
+pub fn JsonSchema.with_max_length(move s: JsonSchema, n: u64) -> JsonSchema {
+    JsonSchema { max_length: .Some(n), ..s }
+}
+
+/// Sets `minimum`.
+pub fn JsonSchema.with_minimum(move s: JsonSchema, n: i64) -> JsonSchema {
+    JsonSchema { minimum: .Some(n), ..s }
+}
+
+/// Sets `maximum`.
+pub fn JsonSchema.with_maximum(move s: JsonSchema, n: i64) -> JsonSchema {
+    JsonSchema { maximum: .Some(n), ..s }
+}
+
+/// Sets `minItems`.
+pub fn JsonSchema.with_min_items(move s: JsonSchema, n: u64) -> JsonSchema {
+    JsonSchema { min_items: .Some(n), ..s }
+}
+
+/// Sets `maxItems`.
+pub fn JsonSchema.with_max_items(move s: JsonSchema, n: u64) -> JsonSchema {
+    JsonSchema { max_items: .Some(n), ..s }
+}
+
+/// Sets `pattern`.
+pub fn JsonSchema.with_pattern(move s: JsonSchema, pattern: str) -> JsonSchema {
+    JsonSchema { pattern: pattern.clone(), ..s }
+}
+
+/// Converts `s` into a `std.json.Value` OpenAPI 3.1 / JSON Schema 2020-12 object.
+pub fn JsonSchema.to_json_value(s: JsonSchema) -> std.json.Value {
+    let obj = std.json.object()
+    if !s.ref_name.is_empty() {
+        obj.push("$$ref", .Str("#/components/schemas/${s.ref_name}"))
+        if !s.description.is_empty() {
+            obj.push("description", .Str(s.description.clone()))
+        }
+        return obj.finish()
+    }
+    if s.kind != "any" {
+        if s.nullable && s.kind != "null" {
+            let kinds: buf<std.json.Value> = std.buf.new()
+            std.buf.push(mut kinds, .Str(s.kind.clone()))
+            std.buf.push(mut kinds, .Str("null"))
+            obj.push("type", .List(move kinds))
+        } else {
+            obj.push("type", .Str(s.kind.clone()))
+        }
+    }
+    if !s.format.is_empty() {
+        obj.push("format", .Str(s.format.clone()))
+    }
+    if !s.description.is_empty() {
+        obj.push("description", .Str(s.description.clone()))
+    }
+    if !s.example.is_empty() {
+        obj.push("example", .Str(s.example.clone()))
+    }
+    if !s.default_json.is_empty() {
+        if (try std.json.Value.parse(s.default_json)).ok() is .Some(dv) {
+            obj.push("default", dv)
+        }
+    }
+    if s.min_length is .Some(n) {
+        obj.push("minLength", std.json.Value.from_u64(n))
+    }
+    if s.max_length is .Some(n) {
+        obj.push("maxLength", std.json.Value.from_u64(n))
+    }
+    if s.minimum is .Some(n) {
+        obj.push("minimum", std.json.Value.from_i64(n))
+    }
+    if s.maximum is .Some(n) {
+        obj.push("maximum", std.json.Value.from_i64(n))
+    }
+    if s.min_items is .Some(n) {
+        obj.push("minItems", std.json.Value.from_u64(n))
+    }
+    if s.max_items is .Some(n) {
+        obj.push("maxItems", std.json.Value.from_u64(n))
+    }
+    if !s.pattern.is_empty() {
+        obj.push("pattern", .Str(s.pattern.clone()))
+    }
+    if !s.enum_values.is_empty() {
+        let vals: buf<std.json.Value> = std.buf.new()
+        for ev in s.enum_values {
+            std.buf.push(mut vals, .Str(ev.clone()))
+        }
+        obj.push("enum", .List(move vals))
+    }
+    if s.items.get_view(0) is .Some(item) {
+        obj.push("items", item.to_json_value())
+    }
+    if !s.properties.is_empty() {
+        let props = std.json.object()
+        let reqs: buf<std.json.Value> = std.buf.new()
+        let req_count: u64 = 0
+        for prop in s.properties {
+            let pval = if !prop.schema.name.is_empty() && prop.schema.ref_name.is_empty() {
+                JsonSchema.ref_to(prop.schema.name).to_json_value()
+            } else {
+                prop.schema.to_json_value()
+            }
+            props.push(prop.name, pval)
+            if prop.required {
+                std.buf.push(mut reqs, .Str(prop.name.clone()))
+                req_count += 1
+            }
+        }
+        obj.push("properties", props.finish())
+        if req_count > 0 {
+            obj.push("required", .List(move reqs))
+        }
+    }
+    if s.additional_properties.get_view(0) is .Some(add) {
+        obj.push("additionalProperties", add.to_json_value())
+    }
+    obj.finish()
+}
+
+/// Serializes `s` to a JSON string.
+pub fn JsonSchema.to_json(s: JsonSchema) -> str {
+    std.json.Value.encode(s.to_json_value())
+}
+
+/// Validates a parsed `std.json.Value` against `schema`, accumulating all errors into `issues`.
+pub fn validate_json_schema(val: std.json.Value, schema: JsonSchema, loc: Vec<str>, mut issues: Vec<ValidationIssue>) {
+    if schema.kind == "any" || !schema.ref_name.is_empty() {
+        return
+    }
+    if val.is_null() {
+        if schema.nullable || schema.kind == "null" {
+            return
+        }
+        issues.push(ValidationIssue { loc: loc.clone(), msg: "value cannot be null", kind: "type_error.none" })
+        return
+    }
+    match schema.kind {
+        "null" => {
+            issues.push(ValidationIssue { loc: loc.clone(), msg: "expected null", kind: "null_type" })
+        },
+        "string" => {
+            let .Some(s) = val.as_str() else {
+                issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be a valid string", kind: "string_type" })
+                return
+            }
+            if schema.min_length is .Some(min_l) {
+                if s.len() < min_l {
+                    issues.push(ValidationIssue { loc: loc.clone(), msg: "String should have at least $min_l characters", kind: "string_too_short" })
+                }
+            }
+            if schema.max_length is .Some(max_l) {
+                if s.len() > max_l {
+                    issues.push(ValidationIssue { loc: loc.clone(), msg: "String should have at most $max_l characters", kind: "string_too_long" })
+                }
+            }
+            if !schema.enum_values.is_empty() {
+                let matched = false
+                for allowed in schema.enum_values {
+                    if allowed == s { matched = true }
+                }
+                if !matched {
+                    issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be one of the allowed enum values", kind: "enum" })
+                }
+            }
+        },
+        "integer" => {
+            if !val.is_number() {
+                issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be a valid integer", kind: "int_type" })
+                return
+            }
+            let as_i = val.as_i64()
+            let as_u = val.as_u64()
+            if as_i.is_none() && as_u.is_none() {
+                issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be a valid integer", kind: "int_parsing" })
+                return
+            }
+            if as_i is .Some(n) {
+                if schema.minimum is .Some(min_v) {
+                    if n < min_v {
+                        issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be greater than or equal to $min_v", kind: "greater_than_equal" })
+                    }
+                }
+                if schema.maximum is .Some(max_v) {
+                    if n > max_v {
+                        issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be less than or equal to $max_v", kind: "less_than_equal" })
+                    }
+                }
+            }
+        },
+        "number" => {
+            if !val.is_number() {
+                issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be a valid number", kind: "float_type" })
+                return
+            }
+            if val.as_f64() is .Some(f) {
+                if schema.minimum is .Some(min_v) {
+                    if f < min_v.to_f64() {
+                        issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be greater than or equal to $min_v", kind: "greater_than_equal" })
+                    }
+                }
+                if schema.maximum is .Some(max_v) {
+                    if f > max_v.to_f64() {
+                        issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be less than or equal to $max_v", kind: "less_than_equal" })
+                    }
+                }
+            }
+        },
+        "boolean" => {
+            if !val.is_bool() {
+                issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be a valid boolean", kind: "bool_type" })
+            }
+        },
+        "array" => {
+            if !val.is_array() {
+                issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be a valid list", kind: "list_type" })
+                return
+            }
+            let len = val.len()
+            if schema.min_items is .Some(min_i) {
+                if len < min_i {
+                    issues.push(ValidationIssue { loc: loc.clone(), msg: "List should have at least $min_i items", kind: "too_short" })
+                }
+            }
+            if schema.max_items is .Some(max_i) {
+                if len > max_i {
+                    issues.push(ValidationIssue { loc: loc.clone(), msg: "List should have at most $max_i items", kind: "too_long" })
+                }
+            }
+            if schema.items.get_view(0) is .Some(item_schema) {
+                for idx in 0..len {
+                    if val.at_view(idx) is .Some(elem) {
+                        let child_loc = loc.clone()
+                        child_loc.push("$idx")
+                        validate_json_schema(elem, item_schema, child_loc, mut issues)
+                    }
+                }
+            }
+        },
+        "object" => {
+            if !val.is_object() {
+                issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be a valid object", kind: "dict_type" })
+                return
+            }
+            for prop in schema.properties {
+                let child_loc = loc.clone()
+                child_loc.push(prop.name.clone())
+                match val.get_view(prop.name) {
+                    .Some(field_val) => {
+                        validate_json_schema(field_val, prop.schema, child_loc, mut issues)
+                    },
+                    .None => {
+                        if prop.required {
+                            issues.push(ValidationIssue { loc: child_loc, msg: "Field required", kind: "missing" })
+                        }
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// OpenAPI `info` object.
+@derive(Eq, Show)
+pub struct OpenApiInfo {
+    pub title: str = "Plasma API",
+    pub version: str = "0.1.0",
+    pub description: str = "",
+}
+
+/// OpenAPI `servers` entry.
+@derive(Eq, Show)
+pub struct OpenApiServer {
+    pub url: str,
+    pub description: str = "",
+}
+
+/// OpenAPI `tags` entry.
+@derive(Eq, Show)
+pub struct OpenApiTag {
+    pub name: str,
+    pub description: str = "",
+}
+
+/// OpenAPI `components.securitySchemes` definition.
+@derive(Eq, Show)
+pub enum SecurityScheme {
+    Bearer { name: str, description: str = "" },
+    ApiKeyHeader { name: str, header_name: str, description: str = "" },
+    ApiKeyQuery { name: str, query_name: str, description: str = "" },
+    Basic { name: str, description: str = "" },
+}
+
+/// Parameter location for OpenAPI operations.
+@derive(Copy, Eq, Show)
+pub enum ParamLocation { Path, Query, Header, Cookie }
+
+/// Returns the OpenAPI `in` keyword for `loc`.
+pub fn ParamLocation.as_str(loc: ParamLocation) -> str {
+    match loc {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+        .Cookie => "cookie",
+    }
+}
+
+/// OpenAPI parameter metadata attached to a route.
+@derive(Eq, Show)
+pub struct ParamSpec {
+    pub name: str,
+    pub location: ParamLocation,
+    pub schema: JsonSchema,
+    pub required: bool = true,
+    pub description: str = "",
+}
+
+/// OpenAPI requestBody metadata attached to a route.
+@derive(Eq, Show)
+pub struct RequestBodySpec {
+    pub content_type: str = "application/json",
+    pub schema: JsonSchema,
+    pub required: bool = true,
+    pub description: str = "",
+}
+
+/// OpenAPI response metadata attached to a route.
+@derive(Eq, Show)
+pub struct ResponseSpec {
+    pub status: u16,
+    pub description: str = "",
+    pub content_type: str = "application/json",
+    pub schema: Option<JsonSchema> = .None,
+}
+
+/// Complete OpenAPI metadata for a single route operation.
+@derive(Eq, Show)
+pub struct OperationSpec {
+    pub method: Method,
+    pub path: str,
+    pub operation_id: str,
+    pub summary: str = "",
+    pub description: str = "",
+    pub tags: Vec<str> = [],
+    pub deprecated: bool = false,
+    pub params: Vec<ParamSpec> = [],
+    pub request_body: Option<RequestBodySpec> = .None,
+    pub responses: Vec<ResponseSpec> = [],
+    pub security: Vec<str> = [],
+}
+
+/// Configuration for automatic OpenAPI and interactive documentation endpoints.
+@derive(Eq, Show)
+pub struct DocsConfig {
+    pub enabled: bool = true,
+    pub openapi_path: str = "/openapi.json",
+    pub swagger_path: str = "/docs",
+    pub redoc_path: str = "/redoc",
+}
+
+/// Complete OpenAPI 3.1.0 specification input.
+@derive(Eq, Show)
+pub struct OpenApiSpec {
+    pub info: OpenApiInfo = OpenApiInfo {},
+    pub servers: Vec<OpenApiServer> = [],
+    pub tags: Vec<OpenApiTag> = [],
+    pub security_schemes: Vec<SecurityScheme> = [],
+    pub operations: Vec<OperationSpec> = [],
+}
+
+/// Collects named schemas recursively into `seen` / `schemas` for `#/components/schemas`.
+priv fn collect_named_schemas(s: JsonSchema, mut seen: Set<str>, mut schemas: Vec<JsonSchema>) {
+    if !s.name.is_empty() && s.ref_name.is_empty() {
+        if seen.insert(s.name.clone()) {
+            schemas.push(s.clone())
+        }
+    }
+    for prop in s.properties {
+        collect_named_schemas(prop.schema, mut seen, mut schemas)
+    }
+    for item in s.items {
+        collect_named_schemas(item, mut seen, mut schemas)
+    }
+    for add in s.additional_properties {
+        collect_named_schemas(add, mut seen, mut schemas)
+    }
+}
+
+priv fn schema_ref_or_inline(s: JsonSchema) -> std.json.Value {
+    if !s.name.is_empty() && s.ref_name.is_empty() {
+        JsonSchema.ref_to(s.name).to_json_value()
+    } else {
+        s.to_json_value()
+    }
+}
+
+priv fn validation_error_schema() -> JsonSchema {
+    let loc_item = JsonSchema.any().with_description("Location path segment")
+    JsonSchema.object("ValidationError")
+        .required_field("loc", JsonSchema.array(move loc_item))
+        .required_field("msg", JsonSchema.string())
+        .required_field("type", JsonSchema.string())
+}
+
+priv fn http_validation_error_schema() -> JsonSchema {
+    JsonSchema.object("HTTPValidationError")
+        .optional_field("detail", JsonSchema.array(JsonSchema.ref_to("ValidationError")))
+}
+
+/// Generates an OpenAPI 3.1.0 JSON document from `spec`.
+pub fn build_openapi_json(spec: OpenApiSpec) -> str {
+    let root = std.json.object()
+    root.push("openapi", .Str("3.1.0"))
+
+    let info_obj = std.json.object()
+    info_obj.push("title", .Str(spec.info.title.clone()))
+    info_obj.push("version", .Str(spec.info.version.clone()))
+    if !spec.info.description.is_empty() {
+        info_obj.push("description", .Str(spec.info.description.clone()))
+    }
+    root.push("info", info_obj.finish())
+
+    if !spec.servers.is_empty() {
+        let srv_list: buf<std.json.Value> = std.buf.new()
+        for srv in spec.servers {
+            let so = std.json.object()
+            so.push("url", .Str(srv.url.clone()))
+            if !srv.description.is_empty() {
+                so.push("description", .Str(srv.description.clone()))
+            }
+            std.buf.push(mut srv_list, so.finish())
+        }
+        root.push("servers", .List(move srv_list))
+    }
+
+    if !spec.tags.is_empty() {
+        let tag_list: buf<std.json.Value> = std.buf.new()
+        for tag in spec.tags {
+            let to = std.json.object()
+            to.push("name", .Str(tag.name.clone()))
+            if !tag.description.is_empty() {
+                to.push("description", .Str(tag.description.clone()))
+            }
+            std.buf.push(mut tag_list, to.finish())
+        }
+        root.push("tags", .List(move tag_list))
+    }
+
+    // Collect named schemas and unique paths preserving insertion order.
+    let seen_schemas: Set<str> = Set.new()
+    let schemas: Vec<JsonSchema> = []
+    let path_order: Vec<str> = []
+    let seen_paths: Set<str> = Set.new()
+    let has_422 = false
+
+    for op in spec.operations {
+        if seen_paths.insert(op.path.clone()) {
+            path_order.push(op.path.clone())
+        }
+        for p in op.params {
+            collect_named_schemas(p.schema, mut seen_schemas, mut schemas)
+        }
+        if op.request_body is .Some(rb) {
+            collect_named_schemas(rb.schema, mut seen_schemas, mut schemas)
+        }
+        for resp in op.responses {
+            if resp.status == 422 { has_422 = true }
+            if resp.schema is .Some(rs) {
+                collect_named_schemas(rs, mut seen_schemas, mut schemas)
+            }
+        }
+    }
+
+    let paths_obj = std.json.object()
+    for path_key in path_order {
+        let item_obj = std.json.object()
+        for op in spec.operations {
+            if op.path != path_key { continue }
+            let op_obj = std.json.object()
+            op_obj.push("operationId", .Str(op.operation_id.clone()))
+            if !op.summary.is_empty() {
+                op_obj.push("summary", .Str(op.summary.clone()))
+            }
+            if !op.description.is_empty() {
+                op_obj.push("description", .Str(op.description.clone()))
+            }
+            if op.deprecated {
+                op_obj.push("deprecated", .Bool(true))
+            }
+            if !op.tags.is_empty() {
+                let ts: buf<std.json.Value> = std.buf.new()
+                for t in op.tags {
+                    std.buf.push(mut ts, .Str(t.clone()))
+                }
+                op_obj.push("tags", .List(move ts))
+            }
+            if !op.params.is_empty() {
+                let ps: buf<std.json.Value> = std.buf.new()
+                for p in op.params {
+                    let po = std.json.object()
+                    po.push("name", .Str(p.name.clone()))
+                    po.push("in", .Str(p.location.as_str()))
+                    po.push("required", .Bool(p.required || p.location == .Path))
+                    if !p.description.is_empty() {
+                        po.push("description", .Str(p.description.clone()))
+                    }
+                    po.push("schema", schema_ref_or_inline(p.schema))
+                    std.buf.push(mut ps, po.finish())
+                }
+                op_obj.push("parameters", .List(move ps))
+            }
+            if op.request_body is .Some(rb) {
+                let rbo = std.json.object()
+                rbo.push("required", .Bool(rb.required))
+                if !rb.description.is_empty() {
+                    rbo.push("description", .Str(rb.description.clone()))
+                }
+                let content_obj = std.json.object()
+                let media_obj = std.json.object()
+                media_obj.push("schema", schema_ref_or_inline(rb.schema))
+                content_obj.push(rb.content_type, media_obj.finish())
+                rbo.push("content", content_obj.finish())
+                op_obj.push("requestBody", rbo.finish())
+            }
+            let resps_obj = std.json.object()
+            if op.responses.is_empty() {
+                let ok_obj = std.json.object()
+                ok_obj.push("description", .Str("Successful Response"))
+                resps_obj.push("200", ok_obj.finish())
+            } else {
+                for resp in op.responses {
+                    let ro = std.json.object()
+                    let desc = if resp.description.is_empty() {
+                        status_reason(resp.status)
+                    } else {
+                        resp.description.clone()
+                    }
+                    ro.push("description", .Str(desc))
+                    if resp.schema is .Some(rs) {
+                        let c_obj = std.json.object()
+                        let m_obj = std.json.object()
+                        m_obj.push("schema", schema_ref_or_inline(rs))
+                        c_obj.push(resp.content_type, m_obj.finish())
+                        ro.push("content", c_obj.finish())
+                    }
+                    resps_obj.push("${resp.status}", ro.finish())
+                }
+            }
+            op_obj.push("responses", resps_obj.finish())
+            if !op.security.is_empty() {
+                let sec_list: buf<std.json.Value> = std.buf.new()
+                for sname in op.security {
+                    let so = std.json.object()
+                    let empty_scopes: buf<std.json.Value> = std.buf.new()
+                    so.push(sname, .List(move empty_scopes))
+                    std.buf.push(mut sec_list, so.finish())
+                }
+                op_obj.push("security", .List(move sec_list))
+            }
+            item_obj.push(op.method.as_lower(), op_obj.finish())
+        }
+        paths_obj.push(path_key, item_obj.finish())
+    }
+    root.push("paths", paths_obj.finish())
+
+    // Build components section.
+    let components = std.json.object()
+    let schemas_obj = std.json.object()
+    for s in schemas {
+        schemas_obj.push(s.name, s.to_json_value())
+    }
+    if has_422 {
+        if !seen_schemas.contains("ValidationError") {
+            schemas_obj.push("ValidationError", validation_error_schema().to_json_value())
+        }
+        if !seen_schemas.contains("HTTPValidationError") {
+            schemas_obj.push("HTTPValidationError", http_validation_error_schema().to_json_value())
+        }
+    }
+    components.push("schemas", schemas_obj.finish())
+
+    if !spec.security_schemes.is_empty() {
+        let sec_obj = std.json.object()
+        for scheme in spec.security_schemes {
+            match scheme {
+                .Bearer { name, description } => {
+                    let s = std.json.object()
+                    s.push("type", .Str("http"))
+                    s.push("scheme", .Str("bearer"))
+                    s.push("bearerFormat", .Str("JWT"))
+                    if !description.is_empty() { s.push("description", .Str(description.clone())) }
+                    sec_obj.push(name, s.finish())
+                },
+                .ApiKeyHeader { name, header_name, description } => {
+                    let s = std.json.object()
+                    s.push("type", .Str("apiKey"))
+                    s.push("in", .Str("header"))
+                    s.push("name", .Str(header_name.clone()))
+                    if !description.is_empty() { s.push("description", .Str(description.clone())) }
+                    sec_obj.push(name, s.finish())
+                },
+                .ApiKeyQuery { name, query_name, description } => {
+                    let s = std.json.object()
+                    s.push("type", .Str("apiKey"))
+                    s.push("in", .Str("query"))
+                    s.push("name", .Str(query_name.clone()))
+                    if !description.is_empty() { s.push("description", .Str(description.clone())) }
+                    sec_obj.push(name, s.finish())
+                },
+                .Basic { name, description } => {
+                    let s = std.json.object()
+                    s.push("type", .Str("http"))
+                    s.push("scheme", .Str("basic"))
+                    if !description.is_empty() { s.push("description", .Str(description.clone())) }
+                    sec_obj.push(name, s.finish())
+                },
+            }
+        }
+        components.push("securitySchemes", sec_obj.finish())
+    }
+    root.push("components", components.finish())
+
+    std.json.Value.encode(root.finish())
+}
+
+/// Renders an interactive Swagger UI HTML page pointing at `openapi_url`.
+pub fn render_swagger_html(title: str, openapi_url: str) -> str {
+    let safe_title = html_escape(title)
+    let safe_url_js = json_escape_str(openapi_url)
+    let safe_url_html = html_escape(openapi_url)
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>$safe_title — Swagger UI</title>
+      <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css" />
+    </head>
+    <body>
+      <main id="swagger-ui" data-openapi-url="$safe_url_html"></main>
+      <noscript>JavaScript is required for interactive docs. Schema available at <a href="$safe_url_html">$safe_url_html</a>.</noscript>
+      <script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+      <script>
+        if (window.SwaggerUIBundle) {
+          window.SwaggerUIBundle({ url: $safe_url_js, dom_id: '#swagger-ui', deepLinking: true });
+        }
+      </script>
+    </body>
+    </html>
+    """
+}
+
+/// Renders a ReDoc HTML documentation page pointing at `openapi_url`.
+pub fn render_redoc_html(title: str, openapi_url: str) -> str {
+    let safe_title = html_escape(title)
+    let safe_url = html_escape(openapi_url)
+    """
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1" />
+      <title>$safe_title — ReDoc</title>
+    </head>
+    <body>
+      <redoc spec-url="$safe_url"></redoc>
+      <noscript>JavaScript is required for ReDoc. Schema available at <a href="$safe_url">$safe_url</a>.</noscript>
+      <script src="https://cdn.redoc.ly/redoc/latest/bundles/redoc.standalone.js"></script>
+    </body>
+    </html>
+    """
+}

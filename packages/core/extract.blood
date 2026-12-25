@@ -1,0 +1,639 @@
+/// Axum-style typed extractors (`Path`, `Query`, `Header`, `Cookie`, `Json`, `Form`, `RawBody`)
+/// and structured `Validator` returning FastAPI-compatible 422 errors.
+namespace plasma
+
+/// A decoded path parameter captured during routing.
+@derive(Eq, Show)
+pub struct PathEntry {
+    pub name: str,
+    pub value: str,
+}
+
+/// Per-request extraction context passed to route handlers.
+@derive(Eq, Show)
+pub struct Context {
+    pub req: Request,
+    pub params: Vec<PathEntry> = [],
+    pub route_name: str = "",
+    pub route_pattern: str = "",
+}
+
+/// Builds a `Context` wrapping `req` with no path parameters.
+pub fn Context.from_request(move req: Request) -> Context {
+    Context { req: move req }
+}
+
+/// Looks up a captured path parameter by name.
+pub fn Context.param(ctx: Context, name: str) -> Option<str> {
+    for entry in ctx.params {
+        if entry.name == name {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+/// Accumulates validation issues and raises `HttpError.Validation` (422) on `finish()`.
+pub struct Validator {
+    priv issues: Vec<ValidationIssue>,
+}
+
+/// Creates a new empty `Validator`.
+pub fn Validator.new() -> Validator {
+    Validator { issues: [] }
+}
+
+/// Records a custom validation issue.
+pub fn Validator.add(mut v: Validator, move loc: Vec<str>, kind: str, msg: str) {
+    v.issues.push(ValidationIssue { loc: move loc, msg: msg.clone(), kind: kind.clone() })
+}
+
+/// Returns true if no validation issues have been recorded.
+pub fn Validator.is_valid(v: Validator) -> bool {
+    v.issues.is_empty()
+}
+
+/// Returns a clone of all recorded issues.
+pub fn Validator.issues(v: Validator) -> Vec<ValidationIssue> {
+    v.issues.clone()
+}
+
+/// Consumes `v`, failing with `HttpError.Validation` (422) if any issues were recorded.
+pub fn Validator.finish(move v: Validator) fails { HttpError } {
+    if !v.issues.is_empty() {
+        fail HttpError.validation(move v.issues)
+    }
+}
+
+/// Ensures `value` is not empty after trimming whitespace.
+pub fn Validator.non_empty(mut v: Validator, move loc: Vec<str>, value: str) {
+    if value.trim().is_empty() {
+        v.add(move loc, "string_too_short", "Value must not be empty")
+    }
+}
+
+/// Ensures `value.len() >= min`.
+pub fn Validator.min_len(mut v: Validator, move loc: Vec<str>, value: str, min: u64) {
+    if value.len() < min {
+        v.add(move loc, "string_too_short", "String should have at least $min characters")
+    }
+}
+
+/// Ensures `value.len() <= max`.
+pub fn Validator.max_len(mut v: Validator, move loc: Vec<str>, value: str, max: u64) {
+    if value.len() > max {
+        v.add(move loc, "string_too_long", "String should have at most $max characters")
+    }
+}
+
+/// Ensures `value >= min`.
+pub fn Validator.min_u64(mut v: Validator, move loc: Vec<str>, value: u64, min: u64) {
+    if value < min {
+        v.add(move loc, "greater_than_equal", "Input should be greater than or equal to $min")
+    }
+}
+
+/// Ensures `value <= max`.
+pub fn Validator.max_u64(mut v: Validator, move loc: Vec<str>, value: u64, max: u64) {
+    if value > max {
+        v.add(move loc, "less_than_equal", "Input should be less than or equal to $max")
+    }
+}
+
+/// Ensures `min <= value && value <= max`.
+pub fn Validator.range_u64(mut v: Validator, move loc: Vec<str>, value: u64, min: u64, max: u64) {
+    if value < min || value > max {
+        v.add(move loc, "value_error", "Input should be between $min and $max")
+    }
+}
+
+/// Ensures `value >= min`.
+pub fn Validator.min_i64(mut v: Validator, move loc: Vec<str>, value: i64, min: i64) {
+    if value < min {
+        v.add(move loc, "greater_than_equal", "Input should be greater than or equal to $min")
+    }
+}
+
+/// Ensures `value <= max`.
+pub fn Validator.max_i64(mut v: Validator, move loc: Vec<str>, value: i64, max: i64) {
+    if value > max {
+        v.add(move loc, "less_than_equal", "Input should be less than or equal to $max")
+    }
+}
+
+/// Ensures `min <= value && value <= max`.
+pub fn Validator.range_i64(mut v: Validator, move loc: Vec<str>, value: i64, min: i64, max: i64) {
+    if value < min || value > max {
+        v.add(move loc, "value_error", "Input should be between $min and $max")
+    }
+}
+
+/// Ensures `value` matches one of `allowed`.
+pub fn Validator.one_of(mut v: Validator, move loc: Vec<str>, value: str, allowed: [str]) {
+    for item in allowed {
+        if item == value { return }
+    }
+    v.add(move loc, "enum", "Value is not one of the allowed options")
+}
+
+/// Ensures `value` has basic `local@domain.tld` structure.
+pub fn Validator.email_like(mut v: Validator, move loc: Vec<str>, value: str) {
+    let at_pos = try { value.find("@")? } catch { NotFound => {
+        v.add(move loc, "value_error", "Invalid email address")
+        return
+    } }
+    if at_pos == 0 || at_pos + 1 >= value.len() {
+        v.add(move loc, "value_error", "Invalid email address")
+        return
+    }
+    let domain = slice_from(value, at_pos + 1)
+    let has_dot = try {
+        let dot = domain.find(".")?
+        dot > 0 && dot + 1 < domain.len()
+    } catch {
+        NotFound => false,
+    }
+    if !has_dot {
+        v.add(move loc, "value_error", "Invalid email address")
+    }
+}
+
+/// Ensures `value` starts with `prefix`.
+pub fn Validator.starts_with(mut v: Validator, move loc: Vec<str>, value: str, prefix: str) {
+    if !value.starts_with(prefix) {
+        v.add(move loc, "value_error", "Value must start with '$prefix'")
+    }
+}
+
+/// Ensures `value` ends with `suffix`.
+pub fn Validator.ends_with(mut v: Validator, move loc: Vec<str>, value: str, suffix: str) {
+    if !value.ends_with(suffix) {
+        v.add(move loc, "value_error", "Value must end with '$suffix'")
+    }
+}
+
+/// Ensures `value` contains only ASCII letters, digits, `_`, or `-`.
+pub fn Validator.ascii_alnum_dash(mut v: Validator, move loc: Vec<str>, value: str) {
+    if value.is_empty() {
+        v.add(move loc, "string_too_short", "Value must not be empty")
+        return
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let is_alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let is_digit = b >= '0' && b <= '9'
+        if !is_alpha && !is_digit && b != '-' && b != '_' {
+            v.add(move loc, "string_pattern_mismatch", "Value must contain only ASCII letters, digits, '-' or '_'")
+            return
+        }
+    }
+}
+
+/// Records an issue when `cond` is false.
+pub fn Validator.check(mut v: Validator, cond: bool, move loc: Vec<str>, kind: str, msg: str) {
+    if !cond {
+        v.add(move loc, kind, msg)
+    }
+}
+
+/// Implemented by request/DTO structs with custom validation rules.
+pub trait Validate {
+    fn validate(value: Self, mut v: Validator)
+}
+
+/// Implemented by types extractable from path/query/form string values.
+pub trait FromParam {
+    fn from_param(raw: str) -> Self from {} fails { HttpError }
+}
+
+impl FromParam for str {
+    fn from_param(raw: str) -> str fails { HttpError } { raw.clone() }
+}
+
+impl FromParam for u64 {
+    fn from_param(raw: str) -> u64 fails { HttpError } {
+        try { std.num.parse_u64(raw)? } catch {
+            std.Malformed { .. } => fail HttpError.validation_one(["param"], "int_parsing", "Input should be a valid unsigned integer"),
+            std.Overflow { .. } => fail HttpError.validation_one(["param"], "int_overflow", "Integer value out of range"),
+        }
+    }
+}
+
+impl FromParam for i64 {
+    fn from_param(raw: str) -> i64 fails { HttpError } {
+        try { std.num.parse_i64(raw)? } catch {
+            std.Malformed { .. } => fail HttpError.validation_one(["param"], "int_parsing", "Input should be a valid integer"),
+            std.Overflow { .. } => fail HttpError.validation_one(["param"], "int_overflow", "Integer value out of range"),
+        }
+    }
+}
+
+impl FromParam for u32 {
+    fn from_param(raw: str) -> u32 fails { HttpError } {
+        let n = try { std.num.parse_u64(raw)? } catch {
+            std.Malformed { .. } => fail HttpError.validation_one(["param"], "int_parsing", "Input should be a valid u32"),
+            std.Overflow { .. } => fail HttpError.validation_one(["param"], "int_overflow", "Integer value out of range"),
+        }
+        if n > 4_294_967_295u64 {
+            fail HttpError.validation_one(["param"], "int_overflow", "Integer value exceeds u32 range")
+        }
+        n.to_u32()
+    }
+}
+
+impl FromParam for i32 {
+    fn from_param(raw: str) -> i32 fails { HttpError } {
+        let n = try { std.num.parse_i64(raw)? } catch {
+            std.Malformed { .. } => fail HttpError.validation_one(["param"], "int_parsing", "Input should be a valid i32"),
+            std.Overflow { .. } => fail HttpError.validation_one(["param"], "int_overflow", "Integer value out of range"),
+        }
+        if n < -2_147_483_648i64 || n > 2_147_483_647i64 {
+            fail HttpError.validation_one(["param"], "int_overflow", "Integer value out of i32 range")
+        }
+        n.to_i32()
+    }
+}
+
+impl FromParam for bool {
+    fn from_param(raw: str) -> bool fails { HttpError } {
+        parse_bool_param(raw, ["param"])?
+    }
+}
+
+/// Implemented by structs extractable from a parsed `Query`.
+pub trait FromQuery {
+    fn from_query(q: Query) -> Self from {} fails { HttpError }
+}
+
+/// Implemented by structs extractable from a parsed URL-encoded `Form`.
+pub trait FromForm {
+    fn from_form(f: Form) -> Self from {} fails { HttpError }
+}
+
+priv fn reloc_error(move err: HttpError, location: str, name: str) -> HttpError {
+    match err {
+        .Validation { issues } => {
+            let rewritten: Vec<ValidationIssue> = []
+            for issue in issues {
+                rewritten.push(ValidationIssue {
+                    loc: [location.clone(), name.clone()],
+                    msg: issue.msg.clone(),
+                    kind: issue.kind.clone(),
+                })
+            }
+            .Validation { issues: move rewritten }
+        },
+        other => other,
+    }
+}
+
+priv fn parse_bool_param(raw: str, move loc: Vec<str>) -> bool fails { HttpError } {
+    match ascii_lower(raw.trim()) {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => fail HttpError.validation_one(move loc, "bool_parsing", "Input should be a valid boolean"),
+    }
+}
+
+/// Axum-style path parameter extractor.
+@derive(Copy)
+pub struct Path {}
+
+/// Extracts a required string path parameter `name`.
+pub fn Path.str(ctx: Context, name: str) -> str fails { HttpError } {
+    let .Some(val) = ctx.param(name) else {
+        fail HttpError.validation_one(["path", name.clone()], "missing", "Missing path parameter '$name'")
+    }
+    val
+}
+
+/// Extracts a required `u64` path parameter `name`.
+pub fn Path.u64(ctx: Context, name: str) -> u64 fails { HttpError } {
+    let raw = Path.str(ctx, name)?
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["path", name.clone()], "int_parsing", "Input should be a valid unsigned integer"),
+        std.Overflow { .. } => fail HttpError.validation_one(["path", name.clone()], "int_overflow", "Integer value out of range"),
+    }
+}
+
+/// Extracts a required `i64` path parameter `name`.
+pub fn Path.i64(ctx: Context, name: str) -> i64 fails { HttpError } {
+    let raw = Path.str(ctx, name)?
+    try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["path", name.clone()], "int_parsing", "Input should be a valid integer"),
+        std.Overflow { .. } => fail HttpError.validation_one(["path", name.clone()], "int_overflow", "Integer value out of range"),
+    }
+}
+
+/// Extracts a required `bool` path parameter `name`.
+pub fn Path.bool(ctx: Context, name: str) -> bool fails { HttpError } {
+    let raw = Path.str(ctx, name)?
+    parse_bool_param(raw, ["path", name.clone()])?
+}
+
+/// Extracts a typed path parameter implementing `FromParam`.
+pub fn Path.extract<T: FromParam>(ctx: Context, name: str) -> T fails { HttpError } {
+    let raw = Path.str(ctx, name)?
+    try { T.from_param(raw)? } catch {
+        err => fail reloc_error(err, "path", name),
+    }
+}
+
+/// Parsed URL query parameters and Axum-style query extractor.
+@derive(Eq, Show)
+pub struct Query {
+    pub pairs: Vec<(str, str)> = [],
+}
+
+/// Parses a raw query string (without leading `?`).
+pub fn Query.parse(raw: str) -> Query fails { HttpError } {
+    let pairs = try { parse_query_pairs(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["query"], "query_invalid", "Malformed percent-encoding in query string"),
+    }
+    Query { pairs: move pairs }
+}
+
+/// Parses query parameters from `ctx.req`.
+pub fn Query.from_ctx(ctx: Context) -> Query fails { HttpError } {
+    Query.parse(ctx.req.raw_query())?
+}
+
+/// Returns the first value for `name` in `q`.
+pub fn Query.get(q: Query, name: str) -> Option<str> {
+    for pair in q.pairs {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// Returns all values for `name` in `q`.
+pub fn Query.get_all(q: Query, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in q.pairs {
+        if pair.0 == name { out.push(pair.1.clone()) }
+    }
+    out
+}
+
+/// Extracts a required string query parameter `name`.
+pub fn Query.str(ctx: Context, name: str) -> str fails { HttpError } {
+    let q = Query.from_ctx(ctx)?
+    let .Some(val) = q.get(name) else {
+        fail HttpError.validation_one(["query", name.clone()], "missing", "Field required")
+    }
+    val
+}
+
+/// Extracts an optional string query parameter `name`.
+pub fn Query.opt(ctx: Context, name: str) -> Option<str> fails { HttpError } {
+    let q = Query.from_ctx(ctx)?
+    q.get(name)
+}
+
+/// Extracts a required `u64` query parameter `name`.
+pub fn Query.u64(ctx: Context, name: str) -> u64 fails { HttpError } {
+    let raw = Query.str(ctx, name)?
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["query", name.clone()], "int_parsing", "Input should be a valid unsigned integer"),
+        std.Overflow { .. } => fail HttpError.validation_one(["query", name.clone()], "int_overflow", "Integer value out of range"),
+    }
+}
+
+/// Extracts an optional `u64` query parameter, returning `fallback` when absent.
+pub fn Query.u64_or(ctx: Context, name: str, fallback: u64) -> u64 fails { HttpError } {
+    match Query.opt_u64(ctx, name)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+/// Extracts an optional `u64` query parameter.
+pub fn Query.opt_u64(ctx: Context, name: str) -> Option<u64> fails { HttpError } {
+    let .Some(raw) = Query.opt(ctx, name)? else { return .None }
+    let parsed = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["query", name.clone()], "int_parsing", "Input should be a valid unsigned integer"),
+        std.Overflow { .. } => fail HttpError.validation_one(["query", name.clone()], "int_overflow", "Integer value out of range"),
+    }
+    .Some(parsed)
+}
+
+/// Extracts a required `i64` query parameter `name`.
+pub fn Query.i64(ctx: Context, name: str) -> i64 fails { HttpError } {
+    let raw = Query.str(ctx, name)?
+    try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["query", name.clone()], "int_parsing", "Input should be a valid integer"),
+        std.Overflow { .. } => fail HttpError.validation_one(["query", name.clone()], "int_overflow", "Integer value out of range"),
+    }
+}
+
+/// Extracts an optional `i64` query parameter, returning `fallback` when absent.
+pub fn Query.i64_or(ctx: Context, name: str, fallback: i64) -> i64 fails { HttpError } {
+    let .Some(raw) = Query.opt(ctx, name)? else { return fallback }
+    try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["query", name.clone()], "int_parsing", "Input should be a valid integer"),
+        std.Overflow { .. } => fail HttpError.validation_one(["query", name.clone()], "int_overflow", "Integer value out of range"),
+    }
+}
+
+/// Extracts an optional `bool` query parameter, returning `fallback` when absent.
+pub fn Query.bool_or(ctx: Context, name: str, fallback: bool) -> bool fails { HttpError } {
+    match Query.opt_bool(ctx, name)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+/// Extracts an optional `bool` query parameter.
+pub fn Query.opt_bool(ctx: Context, name: str) -> Option<bool> fails { HttpError } {
+    let .Some(raw) = Query.opt(ctx, name)? else { return .None }
+    .Some(parse_bool_param(raw, ["query", name.clone()])?)
+}
+
+/// Extracts all occurrences of repeated query parameter `name`.
+pub fn Query.all(ctx: Context, name: str) -> Vec<str> fails { HttpError } {
+    let q = Query.from_ctx(ctx)?
+    q.get_all(name)
+}
+
+/// Extracts a typed query struct implementing `FromQuery`.
+pub fn Query.extract<T: FromQuery>(ctx: Context) -> T fails { HttpError } {
+    let q = Query.from_ctx(ctx)?
+    T.from_query(q)?
+}
+
+/// Extracts an optional header value (case-insensitive).
+pub fn Header.opt(ctx: Context, name: str) -> Option<str> {
+    ctx.req.header(name)
+}
+
+/// Extracts a required header value (case-insensitive), failing 422 when missing.
+pub fn Header.require(ctx: Context, name: str) -> str fails { HttpError } {
+    let .Some(val) = ctx.req.header(name) else {
+        fail HttpError.validation_one(["header", name.clone()], "missing", "Field required")
+    }
+    val
+}
+
+/// Extracts a required `u64` header value (case-insensitive).
+pub fn Header.u64(ctx: Context, name: str) -> u64 fails { HttpError } {
+    let raw = Header.require(ctx, name)?
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["header", name.clone()], "int_parsing", "Input should be a valid unsigned integer"),
+        std.Overflow { .. } => fail HttpError.validation_one(["header", name.clone()], "int_overflow", "Integer value out of range"),
+    }
+}
+
+/// Extracts a Bearer token from the `Authorization` header, if present and well-formed.
+pub fn Header.bearer(ctx: Context) -> Option<str> {
+    let raw = ctx.req.header("authorization")?
+    let lower = ascii_lower(raw)
+    if !lower.starts_with("bearer ") { return .None }
+    let token = slice_from(raw, 7).trim()
+    if token.is_empty() { return .None }
+    .Some(token)
+}
+
+/// Extracts an API key from header `header_name`.
+pub fn Header.api_key(ctx: Context, header_name: str) -> Option<str> {
+    let raw = ctx.req.header(header_name)?
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed)
+}
+
+/// Extracts an optional cookie value by name.
+pub fn Cookie.opt(ctx: Context, name: str) -> Option<str> {
+    ctx.req.cookie(name)
+}
+
+/// Extracts a required cookie value by name, failing 422 when missing.
+pub fn Cookie.require(ctx: Context, name: str) -> str fails { HttpError } {
+    let .Some(val) = ctx.req.cookie(name) else {
+        fail HttpError.validation_one(["cookie", name.clone()], "missing", "Field required")
+    }
+    val
+}
+
+/// Axum-style JSON body extractor with automatic 422 schema & custom validation.
+@derive(Copy)
+pub struct Json {}
+
+/// Decodes the JSON request body into `T`.
+pub fn Json.extract<T: std.Json>(ctx: Context) -> T fails { HttpError } {
+    if ctx.req.body.trim().is_empty() {
+        fail HttpError.validation_one(["body"], "missing", "Field required")
+    }
+    try { std.json.decode<T>(ctx.req.body)? } catch {
+        bad => fail HttpError.validation_one(["body"], "json_invalid", "Invalid JSON: $bad"),
+    }
+}
+
+/// Decodes the JSON body into `T` and runs `Validate.validate`.
+pub fn Json.extract_validated<T: std.Json + Validate>(ctx: Context) -> T fails { HttpError } {
+    let value = Json.extract<T>(ctx)?
+    let v = Validator.new()
+    Validate.validate<T>(value, mut v)
+    v.finish()?
+    value
+}
+
+/// Validates the JSON body against `T.json_schema()` first, then decodes into `T`.
+pub fn Json.extract_schema<T: std.Json + Schema>(ctx: Context) -> T fails { HttpError } {
+    if ctx.req.body.trim().is_empty() {
+        fail HttpError.validation_one(["body"], "missing", "Field required")
+    }
+    let parsed = try { std.json.Value.parse(ctx.req.body)? } catch {
+        bad => fail HttpError.validation_one(["body"], "json_invalid", "JSON decode error: $bad"),
+    }
+    let issues: Vec<ValidationIssue> = []
+    validate_json_schema(parsed, Schema.json_schema<T>(), ["body"], mut issues)
+    if !issues.is_empty() {
+        fail HttpError.validation(move issues)
+    }
+    try { std.json.decode<T>(ctx.req.body)? } catch {
+        bad => fail HttpError.validation_one(["body"], "json_invalid", "Invalid JSON payload: $bad"),
+    }
+}
+
+/// Validates against `T.json_schema()`, decodes `T`, and runs `T.validate`.
+pub fn Json.extract_strict<T: std.Json + Schema + Validate>(ctx: Context) -> T fails { HttpError } {
+    let value = Json.extract_schema<T>(ctx)?
+    let v = Validator.new()
+    Validate.validate<T>(value, mut v)
+    v.finish()?
+    value
+}
+
+/// Parsed `application/x-www-form-urlencoded` body extractor.
+@derive(Eq, Show)
+pub struct Form {
+    pub fields: Vec<(str, str)> = [],
+}
+
+/// Parses a URL-encoded form body from `ctx.req`.
+pub fn Form.extract(ctx: Context) -> Form fails { HttpError } {
+    let fields = try { parse_query_pairs(ctx.req.body)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["body"], "form_invalid", "Malformed URL-encoded form body"),
+    }
+    Form { fields: move fields }
+}
+
+/// Parses a URL-encoded form body and decodes it via `FromForm`.
+pub fn Form.extract_typed<T: FromForm>(ctx: Context) -> T fails { HttpError } {
+    let f = Form.extract(ctx)?
+    T.from_form(f)?
+}
+
+/// Returns the first value for form field `name`.
+pub fn Form.opt(f: Form, name: str) -> Option<str> {
+    for pair in f.fields {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// Returns a required form field `name`, failing 422 when missing.
+pub fn Form.require(f: Form, name: str) -> str fails { HttpError } {
+    let .Some(val) = f.opt(name) else {
+        fail HttpError.validation_one(["body", name.clone()], "missing", "Field required")
+    }
+    val
+}
+
+/// Parses a required `u64` form field `name`.
+pub fn Form.u64(f: Form, name: str) -> u64 fails { HttpError } {
+    let raw = f.require(name)?
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one(["body", name.clone()], "int_parsing", "Input should be a valid unsigned integer"),
+        std.Overflow { .. } => fail HttpError.validation_one(["body", name.clone()], "int_overflow", "Integer value out of range"),
+    }
+}
+
+/// Parses an optional `bool` form field, returning `fallback` when absent.
+pub fn Form.bool_or(f: Form, name: str, fallback: bool) -> bool fails { HttpError } {
+    let .Some(raw) = f.opt(name) else { return fallback }
+    parse_bool_param(raw, ["body", name.clone()])?
+}
+
+/// Returns all values for repeated form field `name`.
+pub fn Form.all(f: Form, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in f.fields {
+        if pair.0 == name { out.push(pair.1.clone()) }
+    }
+    out
+}
+
+/// Raw request body extractor.
+@derive(Copy)
+pub struct RawBody {}
+
+/// Returns the raw request body as UTF-8 text.
+pub fn RawBody.text(ctx: Context) -> str {
+    ctx.req.body.clone()
+}
+
+/// Returns the raw request body as owned bytes.
+pub fn RawBody.bytes(ctx: Context) -> Vec<u8> {
+    std.bytes.of_str(ctx.req.body)
+}

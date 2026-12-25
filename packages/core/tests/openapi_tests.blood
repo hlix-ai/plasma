@@ -1,0 +1,99 @@
+/// Unit tests for OpenAPI 3.1.0 schema generation and `/openapi.json`, `/docs`, `/redoc` endpoints.
+namespace plasma
+
+@derive(Eq, Show, std.Json)
+priv struct WidgetDocSchema {
+    id: u64,
+    name: str,
+    note: Option<str> = .None,
+}
+
+impl Schema for WidgetDocSchema {
+    fn schema_name() -> str { "WidgetDocSchema" }
+    fn json_schema() -> JsonSchema {
+        JsonSchema.object("WidgetDocSchema")
+            .required_field("id", JsonSchema.integer().with_format("uint64"))
+            .required_field("name", JsonSchema.string().with_min_length(1))
+            .optional_field("note", JsonSchema.nullable(JsonSchema.string()))
+    }
+}
+
+priv fn build_openapi_test_router() -> Router {
+    Router.new()
+        .with_info("Widget API", "1.2.3", "Test OpenAPI 3.1 generation")
+        .with_server("https://api.example.com", "Production")
+        .with_tag("widgets", "Widget CRUD")
+        .with_bearer_auth("bearerAuth", "JWT bearer token")
+        .route(
+            Route.post("create_widget", "/widgets")
+                .summary("Create widget")
+                .tag("widgets")
+                .security("bearerAuth")
+                .json_body<WidgetDocSchema>("Widget payload")
+                .response_typed<WidgetDocSchema>(201, "Created widget")
+        )
+        .route(
+            Route.get("get_widget", "/widgets/{id}")
+                .summary("Get widget")
+                .tag("widgets")
+                .path_param("id", JsonSchema.integer(), "Widget ID")
+                .query_param("expand", JsonSchema.boolean(), false, "Expand nested fields")
+                .response_typed<WidgetDocSchema>(200, "Widget")
+                .validation_error_response()
+        )
+}
+
+test "openapi 3.1 json contains info paths nullable types refs security and validation schemas" {
+    let router = build_openapi_test_router()
+    let raw = router.openapi_json()
+    let root = std.json.Value.parse(raw)?
+
+    let .Some(openapi_val) = root.get_view("openapi") else { fail HttpError.internal("missing openapi") }
+    assert openapi_val.as_str() == .Some("3.1.0")
+
+    let .Some(info) = root.get_view("info") else { fail HttpError.internal("missing info") }
+    let .Some(title_val) = info.get_view("title") else { fail HttpError.internal("missing title") }
+    assert title_val.as_str() == .Some("Widget API")
+    let .Some(ver_val) = info.get_view("version") else { fail HttpError.internal("missing version") }
+    assert ver_val.as_str() == .Some("1.2.3")
+
+    let .Some(components) = root.get_view("components") else { fail HttpError.internal("missing components") }
+    let .Some(schemas) = components.get_view("schemas") else { fail HttpError.internal("missing schemas") }
+    assert schemas.get_view("WidgetDocSchema").is_some()
+    assert schemas.get_view("ValidationError").is_some()
+    assert schemas.get_view("HTTPValidationError").is_some()
+
+    // OpenAPI 3.1 represents nullable types as a JSON type array ["string", "null"].
+    assert raw.contains(r#"["string","null"]"#)
+    assert raw.contains(r##""$ref":"#/components/schemas/WidgetDocSchema""##)
+    assert raw.contains(r##""$ref":"#/components/schemas/HTTPValidationError""##)
+    assert raw.contains(r#""bearerAuth""#)
+    assert raw.contains(r#""/widgets/{id}""#)
+    assert raw.contains(r#""in":"query""#)
+}
+
+test "router serves openapi.json swagger /docs and /redoc automatically" {
+    let router = build_openapi_test_router()
+
+    let spec_res = TestClient.get("/openapi.json").send_to { req =>
+        router.dispatch(req) { _name, _ctx => .Ok(Response.ok("unused")) }
+    }
+    assert spec_res.status() == 200
+    assert spec_res.header("content-type") == .Some("application/json")
+    assert spec_res.body().contains(r#""openapi":"3.1.0""#)
+
+    let docs_res = TestClient.get("/docs").send_to { req =>
+        router.dispatch(req) { _name, _ctx => .Ok(Response.ok("unused")) }
+    }
+    assert docs_res.status() == 200
+    assert docs_res.header("content-type") == .Some("text/html; charset=utf-8")
+    assert docs_res.body().contains("SwaggerUIBundle")
+    assert docs_res.body().contains("/openapi.json")
+
+    let redoc_res = TestClient.get("/redoc").send_to { req =>
+        router.dispatch(req) { _name, _ctx => .Ok(Response.ok("unused")) }
+    }
+    assert redoc_res.status() == 200
+    assert redoc_res.header("content-type") == .Some("text/html; charset=utf-8")
+    assert redoc_res.body().contains("<redoc spec-url=\"/openapi.json\">")
+}

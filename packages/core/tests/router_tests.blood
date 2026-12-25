@@ -1,0 +1,84 @@
+/// Unit tests for Router path matching, precedence, sub-routers, HEAD fallback, 405, and conflict checks.
+namespace plasma
+
+priv fn build_routing_test_router() -> Router {
+    let files_sub = Router.new()
+        .route(Route.get("get_file", "/{*filepath}"))
+
+    let users_sub = Router.new()
+        .route(Route.get("list_users", "/"))
+        .route(Route.get("current_user", "/me"))
+        .route(Route.get("get_user", "/{id}"))
+        .route(Route.post("create_user", "/"))
+        .route(Route.get("get_user_post", "/:user_id/posts/:post_id"))
+
+    Router.new()
+        .route(Route.get("root", "/"))
+        .include_router("/users", move users_sub)
+        .include_router("/files", move files_sub)
+}
+
+priv fn dispatch_routing(req: Request) -> Response {
+    let r = build_routing_test_router()
+    r.dispatch(req) { name, ctx =>
+        try {
+            match name {
+                "root" => Response.ok("root"),
+                "list_users" => Response.ok("users-list"),
+                "current_user" => Response.ok("users-me"),
+                "get_user" => {
+                    let id = Path.str(ctx, "id")?
+                    Response.ok("user:$id")
+                },
+                "create_user" => Response.text(201, "created"),
+                "get_user_post" => {
+                    let uid = Path.str(ctx, "user_id")?
+                    let pid = Path.str(ctx, "post_id")?
+                    Response.ok("post:$uid:$pid")
+                },
+                "get_file" => {
+                    let fp = Path.str(ctx, "filepath")?
+                    Response.ok("file:$fp")
+                },
+                _ => Response.not_found("unknown"),
+            }
+        }
+    }
+}
+
+test "router prefers static over param over wildcard and decodes path segments" {
+    assert TestClient.get("/").send_to(dispatch_routing).body() == "root"
+    assert TestClient.get("/users").send_to(dispatch_routing).body() == "users-list"
+    assert TestClient.get("/users/me").send_to(dispatch_routing).body() == "users-me"
+    assert TestClient.get("/users/alice%20smith").send_to(dispatch_routing).body() == "user:alice smith"
+    assert TestClient.get("/users/7/posts/99").send_to(dispatch_routing).body() == "post:7:99"
+    assert TestClient.get("/files/a/b/c.txt").send_to(dispatch_routing).body() == "file:a/b/c.txt"
+}
+
+test "router returns 405 with allow header, 404 on unknown paths, and supports head fallback" {
+    let wrong_method = TestClient.delete("/users/me").send_to(dispatch_routing)
+    assert wrong_method.status() == 405
+    let allow = wrong_method.header("allow") ?? ""
+    assert allow.contains("GET")
+    assert allow.contains("HEAD")
+
+    let missing = TestClient.get("/does-not-exist").send_to(dispatch_routing)
+    assert missing.status() == 404
+
+    let head_resp = TestClient.head("/users/42").send_to(dispatch_routing)
+    assert head_resp.status() == 200
+    assert head_resp.body().is_empty()
+}
+
+test "router validate detects duplicate routes and invalid wildcard placement" {
+    let dup = Router.new()
+        .route(Route.get("a", "/items/{id}"))
+        .route(Route.get("b", "/items/:other"))
+    let dup_res: Result<(), RouteConflict> = try { dup.validate()? }
+    assert dup_res is .Err(RouteConflict.Duplicate { .. })
+
+    let bad_wild = Router.new()
+        .route(Route.get("bad", "/files/{*path}/meta"))
+    let wild_res: Result<(), RouteConflict> = try { bad_wild.validate()? }
+    assert wild_res is .Err(RouteConflict.InvalidPattern { .. })
+}

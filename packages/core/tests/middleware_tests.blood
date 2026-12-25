@@ -1,0 +1,138 @@
+/// Unit tests for Django-style middleware layers and request-scoped services.
+namespace plasma
+
+priv layer TestAppHandler: Handler {
+    fn handle(req: Request) -> Response {
+        provide { RequestScope(req) } {
+            match req.path_only() {
+                "/health" => Response.ok("ok"),
+                "/whoami" => {
+                    let id = CurrentUser.user().map { move p => p.id }.unwrap_or("anon")
+                    let rid = CurrentRequest.request_id()
+                    let theme = CurrentSession.session_get("theme") ?? "default"
+                    Response.ok("user=$id rid=$rid theme=$theme")
+                },
+                "/crash" => Response.text(500, "secret db password leaked"),
+                _ => Response.not_found("nope"),
+            }
+        }
+    }
+}
+
+priv fn make_test_tokens() -> (Map<str, Principal>, Map<str, Principal>) {
+    let bearer: Map<str, Principal> = Map.new()
+    bearer.insert("tok-admin", Principal { id: "alice", roles: ["admin"] })
+    bearer.insert("tok-user", Principal { id: "bob", roles: ["member"] })
+    let keys: Map<str, Principal> = Map.new()
+    keys.insert("k-svc", Principal { id: "svc-1", roles: ["service"] })
+    (bearer, keys)
+}
+
+test "django style middleware stack handles cors request id tracing auth session and error redaction" {
+    let (bearer, keys) = make_test_tokens()
+    let cors = CorsConfig { allow_origins: ["https://app.example.com"], allow_credentials: true }
+    let auth_cfg = BearerAuthConfig { public_paths: ["/health", "/crash"] }
+    let sess_cfg = SessionConfig { auto_create: true }
+    let err_cfg = ErrorConfig { include_internal_details: false }
+
+    provide {
+        Clock.Stepping(1000, 5),
+        RequestIdGen.Counter("req"),
+        TraceSink.Memory,
+        Auth.StaticTokens(bearer, keys),
+        SessionStore.Memory,
+        TestAppHandler,
+        Handler.Session(sess_cfg),
+        Handler.Tracing,
+        Handler.BearerAuth(auth_cfg),
+        Handler.RequestId(RequestIdConfig {}),
+        Handler.Cors(cors),
+        Handler.ErrorHandler(err_cfg),
+    } {
+        // Preflight OPTIONS bypasses auth and succeeds with 204 + CORS headers.
+        let preflight = TestClient.options("/whoami")
+            .header("origin", "https://app.example.com")
+            .header("access-control-request-method", "GET")
+            .send()
+        assert preflight.status() == 204
+        assert preflight.header("access-control-allow-origin") == .Some("https://app.example.com")
+        assert preflight.header("access-control-allow-credentials") == .Some("true")
+        assert preflight.header("vary") == .Some("Origin")
+
+        // Protected route without bearer returns 401.
+        let unauth = TestClient.get("/whoami").send()
+        assert unauth.status() == 401
+
+        // Protected route with valid bearer populates CurrentUser, CurrentRequest, and Session.
+        let authed = TestClient.get("/whoami")
+            .bearer("tok-admin")
+            .header("origin", "https://app.example.com")
+            .send()
+        assert authed.status() == 200
+        assert authed.body().contains("user=alice")
+        assert authed.body().contains("rid=req-")
+        assert authed.header("x-request-id").is_some()
+        assert authed.set_cookies().len() == 1
+        assert authed.set_cookies()[0].contains("plasma_session=")
+
+        // 500 internal details are redacted.
+        let crash = TestClient.get("/crash").send()
+        assert crash.status() == 500
+        assert !crash.body().contains("password")
+        assert crash.body().contains("internal server error")
+
+        // TraceSink recorded events.
+        let events = TraceSink.Read.events()
+        assert events.len() >= 2
+    }
+}
+
+test "rate limit middleware enforces fixed window limits and resets after window" {
+    let rl = RateLimitConfig { max_requests: 2, window_ms: 1000 }
+    provide {
+        Clock.Stepping(0, 400),
+        TestAppHandler,
+        Handler.RateLimit(rl),
+    } {
+        let r1 = TestClient.get("/health").client_ip("10.0.0.1").send()
+        assert r1.status() == 200
+        assert r1.header("x-ratelimit-remaining") == .Some("1")
+
+        let r2 = TestClient.get("/health").client_ip("10.0.0.1").send()
+        assert r2.status() == 200
+        assert r2.header("x-ratelimit-remaining") == .Some("0")
+
+        // t=800ms: still within 1000ms window -> 429 Too Many Requests.
+        let r3 = TestClient.get("/health").client_ip("10.0.0.1").send()
+        assert r3.status() == 429
+        assert r3.header("retry-after").is_some()
+
+        // t=1200ms: new window -> allowed again.
+        let r4 = TestClient.get("/health").client_ip("10.0.0.1").send()
+        assert r4.status() == 200
+        assert r4.header("x-ratelimit-remaining") == .Some("1")
+    }
+}
+
+test "api key auth middleware supports header and query param plus role checks" {
+    let (bearer, keys) = make_test_tokens()
+    let cfg = ApiKeyAuthConfig {
+        header_name: "x-api-key",
+        query_param: .Some("api_key"),
+        required_roles: ["service"],
+    }
+    provide {
+        Auth.StaticTokens(bearer, keys),
+        TestAppHandler,
+        Handler.ApiKeyAuth(cfg),
+    } {
+        assert TestClient.get("/whoami").send().status() == 401
+        assert TestClient.get("/whoami").api_key("x-api-key", "wrong").send().status() == 401
+        let ok_hdr = TestClient.get("/whoami").api_key("x-api-key", "k-svc").send()
+        assert ok_hdr.status() == 200
+        assert ok_hdr.body().contains("user=svc-1")
+        let ok_q = TestClient.get("/whoami").query("api_key", "k-svc").send()
+        assert ok_q.status() == 200
+        assert ok_q.body().contains("user=svc-1")
+    }
+}

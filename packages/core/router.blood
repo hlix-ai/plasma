@@ -1,0 +1,490 @@
+/// Declarative FastAPI-style `Route` and `Router` with typed OpenAPI 3.1 metadata,
+/// sub-router mounting, specificity-based matching, and built-in `/openapi.json`, `/docs`, `/redoc`.
+namespace plasma
+
+/// Route conflict detected when validating or mounting routes on a `Router`.
+@derive(Eq, Show)
+pub enum RouteConflict {
+    Duplicate { method: Method, path: str, first: str, second: str },
+    InvalidPattern { path: str, reason: str },
+}
+
+/// Declarative definition of a single HTTP route and its OpenAPI 3.1 contract.
+@derive(Eq, Show)
+pub struct Route {
+    pub spec: OperationSpec,
+}
+
+/// Creates a route definition with `method`, handler key `name`, and path pattern `path`.
+pub fn Route.new(method: Method, name: str, path: str) -> Route {
+    Route {
+        spec: OperationSpec {
+            method,
+            path: normalize_path(path),
+            operation_id: name.clone(),
+        },
+    }
+}
+
+/// Creates a `GET` route definition.
+pub fn Route.get(name: str, path: str) -> Route { Route.new(.GET, name, path) }
+
+/// Creates a `POST` route definition.
+pub fn Route.post(name: str, path: str) -> Route { Route.new(.POST, name, path) }
+
+/// Creates a `PUT` route definition.
+pub fn Route.put(name: str, path: str) -> Route { Route.new(.PUT, name, path) }
+
+/// Creates a `PATCH` route definition.
+pub fn Route.patch(name: str, path: str) -> Route { Route.new(.PATCH, name, path) }
+
+/// Creates a `DELETE` route definition.
+pub fn Route.delete(name: str, path: str) -> Route { Route.new(.DELETE, name, path) }
+
+/// Creates an `OPTIONS` route definition.
+pub fn Route.options(name: str, path: str) -> Route { Route.new(.OPTIONS, name, path) }
+
+/// Creates a `HEAD` route definition.
+pub fn Route.head(name: str, path: str) -> Route { Route.new(.HEAD, name, path) }
+
+/// Sets the route summary for OpenAPI docs.
+pub fn Route.summary(move r: Route, summary: str) -> Route {
+    Route { spec: OperationSpec { summary: summary.clone(), ..r.spec } }
+}
+
+/// Sets the route description for OpenAPI docs.
+pub fn Route.description(move r: Route, description: str) -> Route {
+    Route { spec: OperationSpec { description: description.clone(), ..r.spec } }
+}
+
+/// Appends an OpenAPI tag to `r`.
+pub fn Route.tag(move r: Route, tag: str) -> Route {
+    let tags = r.spec.tags
+    tags.push(tag.clone())
+    Route { spec: OperationSpec { tags: move tags, ..r.spec } }
+}
+
+/// Marks `r` as deprecated in OpenAPI docs.
+pub fn Route.deprecated(move r: Route) -> Route {
+    Route { spec: OperationSpec { deprecated: true, ..r.spec } }
+}
+
+/// Declares a path parameter on `r`.
+pub fn Route.path_param(move r: Route, name: str, move schema: JsonSchema, description: str) -> Route {
+    let params = r.spec.params
+    params.push(ParamSpec { name: name.clone(), location: .Path, schema: move schema, required: true, description: description.clone() })
+    Route { spec: OperationSpec { params: move params, ..r.spec } }
+}
+
+/// Declares a query parameter on `r`.
+pub fn Route.query_param(move r: Route, name: str, move schema: JsonSchema, required: bool, description: str) -> Route {
+    let params = r.spec.params
+    params.push(ParamSpec { name: name.clone(), location: .Query, schema: move schema, required, description: description.clone() })
+    Route { spec: OperationSpec { params: move params, ..r.spec } }
+}
+
+/// Declares a header parameter on `r`.
+pub fn Route.header_param(move r: Route, name: str, move schema: JsonSchema, required: bool, description: str) -> Route {
+    let params = r.spec.params
+    params.push(ParamSpec { name: name.clone(), location: .Header, schema: move schema, required, description: description.clone() })
+    Route { spec: OperationSpec { params: move params, ..r.spec } }
+}
+
+/// Declares a cookie parameter on `r`.
+pub fn Route.cookie_param(move r: Route, name: str, move schema: JsonSchema, required: bool, description: str) -> Route {
+    let params = r.spec.params
+    params.push(ParamSpec { name: name.clone(), location: .Cookie, schema: move schema, required, description: description.clone() })
+    Route { spec: OperationSpec { params: move params, ..r.spec } }
+}
+
+/// Declares a typed JSON request body derived from `T: Schema` and auto-registers 422 response.
+pub fn Route.json_body<T: Schema>(move r: Route, description: str) -> Route {
+    let next = r.json_body_schema(T.json_schema(), true, description)
+    next.validation_error_response()
+}
+
+/// Declares a JSON request body from an explicit `JsonSchema`.
+pub fn Route.json_body_schema(move r: Route, move schema: JsonSchema, required: bool, description: str) -> Route {
+    Route {
+        spec: OperationSpec {
+            request_body: .Some(RequestBodySpec {
+                content_type: "application/json",
+                schema: move schema,
+                required,
+                description: description.clone(),
+            }),
+            ..r.spec
+        },
+    }
+}
+
+/// Declares an `application/x-www-form-urlencoded` request body.
+pub fn Route.form_body(move r: Route, move schema: JsonSchema, description: str) -> Route {
+    Route {
+        spec: OperationSpec {
+            request_body: .Some(RequestBodySpec {
+                content_type: "application/x-www-form-urlencoded",
+                schema: move schema,
+                required: true,
+                description: description.clone(),
+            }),
+            ..r.spec
+        },
+    }
+}
+
+/// Declares a typed JSON response derived from `T: Schema`.
+pub fn Route.response_typed<T: Schema>(move r: Route, status: u16, description: str) -> Route {
+    r.response_schema(status, "application/json", T.json_schema(), description)
+}
+
+/// Declares a response with an explicit content type and `JsonSchema`.
+pub fn Route.response_schema(move r: Route, status: u16, content_type: str, move schema: JsonSchema, description: str) -> Route {
+    let responses = r.spec.responses
+    responses.push(ResponseSpec {
+        status,
+        description: description.clone(),
+        content_type: content_type.clone(),
+        schema: .Some(move schema),
+    })
+    Route { spec: OperationSpec { responses: move responses, ..r.spec } }
+}
+
+/// Declares a 200 Server-Sent Events (`text/event-stream`) response.
+pub fn Route.response_sse(move r: Route, description: str) -> Route {
+    r.response_schema(200, "text/event-stream", JsonSchema.string(), description)
+}
+
+/// Declares a non-body or generic error response status code.
+pub fn Route.error_response(move r: Route, status: u16, description: str) -> Route {
+    let responses = r.spec.responses
+    responses.push(ResponseSpec {
+        status,
+        description: description.clone(),
+        content_type: "application/json",
+        schema: .None,
+    })
+    Route { spec: OperationSpec { responses: move responses, ..r.spec } }
+}
+
+/// Adds the standard FastAPI-compatible 422 `HTTPValidationError` response if not already present.
+pub fn Route.validation_error_response(move r: Route) -> Route {
+    for existing in r.spec.responses {
+        if existing.status == 422 { return r }
+    }
+    r.response_schema(422, "application/json", JsonSchema.ref_to("HTTPValidationError"), "Validation Error")
+}
+
+/// Declares a required OpenAPI security scheme name for `r`.
+pub fn Route.security(move r: Route, scheme_name: str) -> Route {
+    let sec = r.spec.security
+    sec.push(scheme_name.clone())
+    Route { spec: OperationSpec { security: move sec, ..r.spec } }
+}
+
+/// Plasma router holding routes, OpenAPI 3.1 metadata, and docs endpoint config.
+@derive(Eq, Show)
+pub struct Router {
+    pub info: OpenApiInfo = OpenApiInfo {},
+    pub servers: Vec<OpenApiServer> = [],
+    pub tags: Vec<OpenApiTag> = [],
+    pub security_schemes: Vec<SecurityScheme> = [],
+    pub routes: Vec<Route> = [],
+    pub docs: DocsConfig = DocsConfig {},
+}
+
+/// Creates a new empty `Router` with OpenAPI 3.1 docs enabled (`/openapi.json`, `/docs`, `/redoc`).
+pub fn Router.new() -> Router {
+    Router {}
+}
+
+/// Sets OpenAPI `info` metadata.
+pub fn Router.with_info(move r: Router, title: str, version: str, description: str) -> Router {
+    Router { info: OpenApiInfo { title: title.clone(), version: version.clone(), description: description.clone() }, ..r }
+}
+
+/// Adds a server entry to the OpenAPI specification.
+pub fn Router.with_server(move r: Router, url: str, description: str) -> Router {
+    let servers = r.servers
+    servers.push(OpenApiServer { url: url.clone(), description: description.clone() })
+    Router { servers: move servers, ..r }
+}
+
+/// Adds a tag description to the OpenAPI specification.
+pub fn Router.with_tag(move r: Router, name: str, description: str) -> Router {
+    let tags = r.tags
+    tags.push(OpenApiTag { name: name.clone(), description: description.clone() })
+    Router { tags: move tags, ..r }
+}
+
+/// Registers an HTTP Bearer security scheme in OpenAPI components.
+pub fn Router.with_bearer_auth(move r: Router, name: str, description: str) -> Router {
+    let schemes = r.security_schemes
+    schemes.push(.Bearer { name: name.clone(), description: description.clone() })
+    Router { security_schemes: move schemes, ..r }
+}
+
+/// Registers an API-key header security scheme in OpenAPI components.
+pub fn Router.with_api_key_auth(move r: Router, name: str, header_name: str) -> Router {
+    let schemes = r.security_schemes
+    schemes.push(.ApiKeyHeader { name: name.clone(), header_name: header_name.clone() })
+    Router { security_schemes: move schemes, ..r }
+}
+
+/// Configures `/openapi.json`, `/docs`, and `/redoc` paths (or disables them).
+pub fn Router.with_docs_config(move r: Router, move docs: DocsConfig) -> Router {
+    Router { docs: move docs, ..r }
+}
+
+/// Registers a route on `r`.
+pub fn Router.route(move r: Router, move route: Route) -> Router {
+    let routes = r.routes
+    routes.push(move route)
+    Router { routes: move routes, ..r }
+}
+
+/// Mounts all routes, tags, and security schemes from `sub` under `prefix`.
+pub fn Router.include_router(move r: Router, prefix: str, move sub: Router) -> Router {
+    let routes = r.routes
+    for sub_route in move sub.routes {
+        let full_path = join_paths(prefix, sub_route.spec.path)
+        routes.push(Route { spec: OperationSpec { path: full_path, ..sub_route.spec } })
+    }
+    let tags = r.tags
+    for tag in move sub.tags {
+        tags.push(move tag)
+    }
+    let schemes = r.security_schemes
+    for scheme in move sub.security_schemes {
+        schemes.push(move scheme)
+    }
+    Router { routes: move routes, tags: move tags, security_schemes: move schemes, ..r }
+}
+
+/// Validates all registered route patterns and checks for duplicate `(method, pattern)` pairs.
+pub fn Router.validate(r: Router) fails { RouteConflict } {
+    for i in 0..r.routes.len() {
+        let ri = r.routes[i].spec
+        if !ri.path.starts_with("/") {
+            fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "path must start with '/'" }
+        }
+        let segs = split_segments(ri.path)
+        for s_idx in 0..segs.len() {
+            let seg = segs[s_idx]
+            if seg.starts_with("{*") && s_idx + 1 != segs.len() {
+                fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "wildcard segment must be last" }
+            }
+        }
+        for j in (i + 1)..r.routes.len() {
+            let rj = r.routes[j].spec
+            if ri.method == rj.method && canonical_pattern(ri.path) == canonical_pattern(rj.path) {
+                fail RouteConflict.Duplicate {
+                    method: ri.method,
+                    path: ri.path.clone(),
+                    first: ri.operation_id.clone(),
+                    second: rj.operation_id.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Builds the OpenAPI 3.1.0 specification struct for `r`.
+pub fn Router.openapi_spec(r: Router) -> OpenApiSpec {
+    let ops: Vec<OperationSpec> = []
+    for route in r.routes {
+        ops.push(route.spec.clone())
+    }
+    OpenApiSpec {
+        info: r.info.clone(),
+        servers: r.servers.clone(),
+        tags: r.tags.clone(),
+        security_schemes: r.security_schemes.clone(),
+        operations: move ops,
+    }
+}
+
+/// Generates the OpenAPI 3.1.0 JSON string for `r`.
+pub fn Router.openapi_json(r: Router) -> str {
+    build_openapi_json(r.openapi_spec())
+}
+
+/// Converts a handler `Result<Response, HttpError>` into an HTTP `Response`.
+pub fn handle_result(move outcome: Result<Response, HttpError>) -> Response {
+    match move outcome {
+        .Ok(resp) => resp,
+        .Err(err) => err.to_response(),
+    }
+}
+
+/// Dispatches `req` against `r`, serving `/openapi.json`, `/docs`, `/redoc` automatically,
+/// handling `HEAD` fallback for `GET`, `405 Method Not Allowed`, and `404 Not Found`.
+pub fn Router.dispatch(r: Router, req: Request, on_route: (str, Context) -> Result<Response, HttpError>) -> Response {
+    let req_path = normalize_path(req.path_only())
+
+    if r.docs.enabled && (req.method == .GET || req.method == .HEAD) {
+        if req_path == normalize_path(r.docs.openapi_path) {
+            let resp = Response.json_raw(200, r.openapi_json())
+            return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
+        }
+        if req_path == normalize_path(r.docs.swagger_path) {
+            let resp = Response.html(200, render_swagger_html(r.info.title, r.docs.openapi_path))
+            return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
+        }
+        if req_path == normalize_path(r.docs.redoc_path) {
+            let resp = Response.html(200, render_redoc_html(r.info.title, r.docs.openapi_path))
+            return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
+        }
+    }
+
+    let best_idx: Option<u64> = .None
+    let best_score: u64 = 0
+    let best_params: Vec<PathEntry> = []
+    let head_fallback_idx: Option<u64> = .None
+    let head_fallback_score: u64 = 0
+    let head_fallback_params: Vec<PathEntry> = []
+    let allowed_methods: Vec<Method> = []
+
+    for i in 0..r.routes.len() {
+        let spec = r.routes[i].spec
+        let matched = match_pattern(spec.path, req_path)
+        if matched is .Some((score, params)) {
+            if !method_in_list(allowed_methods, spec.method) {
+                allowed_methods.push(spec.method)
+            }
+            if spec.method == req.method {
+                if best_idx.is_none() || score > best_score {
+                    best_idx = .Some(i)
+                    best_score = score
+                    best_params = move params
+                }
+            } else if req.method == .HEAD && spec.method == .GET {
+                if head_fallback_idx.is_none() || score > head_fallback_score {
+                    head_fallback_idx = .Some(i)
+                    head_fallback_score = score
+                    head_fallback_params = move params
+                }
+            }
+        }
+    }
+
+    if best_idx is .Some(idx) {
+        let spec = r.routes[idx].spec
+        let ctx = Context {
+            req: req.clone(),
+            params: move best_params,
+            route_name: spec.operation_id.clone(),
+            route_pattern: spec.path.clone(),
+        }
+        let resp = handle_result(on_route(spec.operation_id, ctx))
+        return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
+    }
+
+    if head_fallback_idx is .Some(idx) {
+        let spec = r.routes[idx].spec
+        let ctx = Context {
+            req: req.clone(),
+            params: move head_fallback_params,
+            route_name: spec.operation_id.clone(),
+            route_pattern: spec.path.clone(),
+        }
+        let resp = handle_result(on_route(spec.operation_id, ctx))
+        return Response { body: "", chunks: [], is_stream: false, ..resp }
+    }
+
+    if !allowed_methods.is_empty() {
+        let allow_parts: Vec<str> = []
+        let has_get = false
+        for m in allowed_methods {
+            if m == .GET { has_get = true }
+            allow_parts.push(m.as_str())
+        }
+        if has_get && !method_in_list(allowed_methods, .HEAD) {
+            allow_parts.push("HEAD")
+        }
+        return Response.method_not_allowed(std.text.join(allow_parts, ", "))
+    }
+
+    Response.not_found("route not found: $req_path")
+}
+
+priv fn split_segments(path: str) -> Vec<str> {
+    let norm = normalize_path(path)
+    if norm == "/" { return [] }
+    let trimmed = slice_from(norm, 1)
+    trimmed.split("/")
+}
+
+priv fn canonical_pattern(path: str) -> str {
+    let segs = split_segments(path)
+    if segs.is_empty() { return "/" }
+    let out: str = ""
+    for seg in segs {
+        out.push("/")
+        if seg.starts_with("{*") && seg.ends_with("}") {
+            out.push("{*}")
+        } else if (seg.starts_with("{") && seg.ends_with("}")) || seg.starts_with(":") {
+            out.push("{}")
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+priv fn match_pattern(pattern: str, path: str) -> Option<(u64, Vec<PathEntry>)> {
+    let pat_segs = split_segments(pattern)
+    let path_segs = split_segments(path)
+    let params: Vec<PathEntry> = []
+    let score: u64 = 0
+
+    let p_i: u64 = 0
+    while p_i < pat_segs.len() {
+        let pat = pat_segs[p_i]
+        if pat.starts_with("{*") && pat.ends_with("}") && pat.len() > 3 {
+            let name = slice_range(pat, 2, pat.len() - 1)
+            let rest: Vec<str> = []
+            for j in p_i..path_segs.len() {
+                let decoded = (try percent_decode_component(path_segs[j])).ok() ?? path_segs[j].clone()
+                rest.push(decoded)
+            }
+            params.push(PathEntry { name, value: std.text.join(rest, "/") })
+            score = score * 10 + 1
+            return .Some((score, move params))
+        }
+        if p_i >= path_segs.len() {
+            return .None
+        }
+        let seg = path_segs[p_i]
+        if pat.starts_with("{") && pat.ends_with("}") && pat.len() > 2 {
+            if seg.is_empty() { return .None }
+            let name = slice_range(pat, 1, pat.len() - 1)
+            let decoded = (try percent_decode_component(seg)).ok() ?? seg.clone()
+            params.push(PathEntry { name, value: decoded })
+            score = score * 10 + 2
+        } else if pat.starts_with(":") && pat.len() > 1 {
+            if seg.is_empty() { return .None }
+            let name = slice_from(pat, 1)
+            let decoded = (try percent_decode_component(seg)).ok() ?? seg.clone()
+            params.push(PathEntry { name, value: decoded })
+            score = score * 10 + 2
+        } else if pat == seg {
+            score = score * 10 + 3
+        } else {
+            return .None
+        }
+        p_i += 1
+    }
+
+    if pat_segs.len() != path_segs.len() {
+        return .None
+    }
+    .Some((score, move params))
+}
+
+priv fn method_in_list(list: [Method], want: Method) -> bool {
+    for m in list {
+        if m == want { return true }
+    }
+    false
+}

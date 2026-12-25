@@ -1,0 +1,213 @@
+/// Structured HTTP errors and FastAPI-compatible 422 validation error responses.
+namespace plasma
+
+/// A single validation failure item serialized as `{"loc":[...],"msg":"...","type":"..."}`.
+@derive(Eq, Show, std.Json)
+pub struct ValidationIssue {
+    pub loc: Vec<str>,
+    pub msg: str,
+    pub kind: str,
+}
+
+/// Structured HTTP error returned by extractors, middleware, and route handlers.
+@derive(Eq, Show)
+pub enum HttpError {
+    BadRequest { message: str },
+    Unauthorized { message: str },
+    Forbidden { message: str },
+    NotFound { message: str },
+    MethodNotAllowed { allow: str },
+    Conflict { message: str },
+    PayloadTooLarge { message: str },
+    Validation { issues: Vec<ValidationIssue> },
+    TooManyRequests { message: str, retry_after_secs: u64 = 1 },
+    Internal { message: str },
+    Custom { status: u16, code: str, message: str },
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ErrorDetail {
+    code: str,
+    message: str,
+    status: u16,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ErrorEnvelope {
+    error: ErrorDetail,
+}
+
+/// Builds a 400 Bad Request error.
+pub fn HttpError.bad_request(message: str) -> HttpError {
+    .BadRequest { message: message.clone() }
+}
+
+/// Builds a 401 Unauthorized error.
+pub fn HttpError.unauthorized(message: str) -> HttpError {
+    .Unauthorized { message: message.clone() }
+}
+
+/// Builds a 403 Forbidden error.
+pub fn HttpError.forbidden(message: str) -> HttpError {
+    .Forbidden { message: message.clone() }
+}
+
+/// Builds a 404 Not Found error.
+pub fn HttpError.not_found(message: str) -> HttpError {
+    .NotFound { message: message.clone() }
+}
+
+/// Builds a 409 Conflict error.
+pub fn HttpError.conflict(message: str) -> HttpError {
+    .Conflict { message: message.clone() }
+}
+
+/// Builds a 413 Payload Too Large error.
+pub fn HttpError.payload_too_large(message: str) -> HttpError {
+    .PayloadTooLarge { message: message.clone() }
+}
+
+/// Builds a 422 Unprocessable Entity validation error from `issues`.
+pub fn HttpError.validation(move issues: Vec<ValidationIssue>) -> HttpError {
+    .Validation { issues: move issues }
+}
+
+/// Builds a 422 Unprocessable Entity error with a single issue.
+pub fn HttpError.validation_one(move loc: Vec<str>, kind: str, msg: str) -> HttpError {
+    .Validation { issues: [ValidationIssue { loc: move loc, msg: msg.clone(), kind: kind.clone() }] }
+}
+
+/// Builds a 429 Too Many Requests error.
+pub fn HttpError.too_many_requests(message: str, retry_after_secs: u64) -> HttpError {
+    .TooManyRequests { message: message.clone(), retry_after_secs }
+}
+
+/// Builds a 500 Internal Server Error.
+pub fn HttpError.internal(message: str) -> HttpError {
+    .Internal { message: message.clone() }
+}
+
+/// Builds a custom HTTP error.
+pub fn HttpError.custom(status: u16, code: str, message: str) -> HttpError {
+    .Custom { status, code: code.clone(), message: message.clone() }
+}
+
+/// Returns the HTTP status code associated with `err`.
+pub fn HttpError.status(err: HttpError) -> u16 {
+    match err {
+        .BadRequest { .. } => 400,
+        .Unauthorized { .. } => 401,
+        .Forbidden { .. } => 403,
+        .NotFound { .. } => 404,
+        .MethodNotAllowed { .. } => 405,
+        .Conflict { .. } => 409,
+        .PayloadTooLarge { .. } => 413,
+        .Validation { .. } => 422,
+        .TooManyRequests { .. } => 429,
+        .Internal { .. } => 500,
+        .Custom { status, .. } => status,
+    }
+}
+
+/// Returns the stable machine-readable error code for `err`.
+pub fn HttpError.code(err: HttpError) -> str {
+    match err {
+        .BadRequest { .. } => "bad_request",
+        .Unauthorized { .. } => "unauthorized",
+        .Forbidden { .. } => "forbidden",
+        .NotFound { .. } => "not_found",
+        .MethodNotAllowed { .. } => "method_not_allowed",
+        .Conflict { .. } => "conflict",
+        .PayloadTooLarge { .. } => "payload_too_large",
+        .Validation { .. } => "validation_error",
+        .TooManyRequests { .. } => "too_many_requests",
+        .Internal { .. } => "internal_error",
+        .Custom { code, .. } => code.clone(),
+    }
+}
+
+/// Encodes `issues` into FastAPI-compatible JSON: `{"detail":[{"loc":[...],"msg":"...","type":"..."}]}`.
+pub fn encode_validation_body(issues: [ValidationIssue]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str(r#"{"detail":["#)
+    for i in 0..issues.len() {
+        if i > 0 { out.push_byte(',') }
+        let issue = issues[i]
+        out.push_str(r#"{"loc":["#)
+        for j in 0..issue.loc.len() {
+            if j > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, issue.loc[j])
+        }
+        out.push_str(r#"],"msg":"#)
+        std.json.push_str(mut out, issue.msg)
+        out.push_str(r#","type":"#)
+        std.json.push_str(mut out, issue.kind)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parses a FastAPI-compatible 422 JSON body back into `Vec<ValidationIssue>`.
+pub fn parse_validation_response(body: str) -> Vec<ValidationIssue> fails { std.json.Bad } {
+    let root = std.json.Value.parse(body)?
+    let .Some(detail_val) = root.get_view("detail") else {
+        fail std.json.Bad { at: 0, field: .Some("detail"), expected: "array", found: .Missing }
+    }
+    if !detail_val.is_array() {
+        fail std.json.Bad { at: 0, field: .Some("detail"), expected: "array", found: .Other }
+    }
+    let issues: Vec<ValidationIssue> = []
+    for i in 0..detail_val.len() {
+        let .Some(item) = detail_val.at_view(i) else { break }
+        let loc: Vec<str> = []
+        if item.get_view("loc") is .Some(loc_val) && loc_val.is_array() {
+            for j in 0..loc_val.len() {
+                if loc_val.at_view(j) is .Some(part) {
+                    if part.as_str() is .Some(s) {
+                        loc.push(s)
+                    } else if part.as_u64() is .Some(n) {
+                        loc.push("$n")
+                    }
+                }
+            }
+        }
+        let msg = if item.get_view("msg") is .Some(mv) { mv.as_str() ?? "" } else { "" }
+        let kind = if item.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+        issues.push(ValidationIssue { loc: move loc, msg, kind })
+    }
+    issues
+}
+
+/// Converts `err` into a structured HTTP JSON `Response`.
+pub fn HttpError.to_response(err: HttpError) -> Response {
+    match err {
+        .Validation { issues } => Response.json_raw(422, encode_validation_body(issues)),
+        .MethodNotAllowed { allow } => {
+            let body = std.json.encode(ErrorEnvelope {
+                error: ErrorDetail { code: "method_not_allowed", message: "method not allowed", status: 405 },
+            })
+            Response.json_raw(405, body).with_header("allow", allow)
+        },
+        .TooManyRequests { message, retry_after_secs } => {
+            let body = std.json.encode(ErrorEnvelope {
+                error: ErrorDetail { code: "too_many_requests", message: message.clone(), status: 429 },
+            })
+            Response.json_raw(429, body).with_header("retry-after", "$retry_after_secs")
+        },
+        .BadRequest { message } => error_json(400, "bad_request", message),
+        .Unauthorized { message } => error_json(401, "unauthorized", message),
+        .Forbidden { message } => error_json(403, "forbidden", message),
+        .NotFound { message } => error_json(404, "not_found", message),
+        .Conflict { message } => error_json(409, "conflict", message),
+        .PayloadTooLarge { message } => error_json(413, "payload_too_large", message),
+        .Internal { message } => error_json(500, "internal_error", message),
+        .Custom { status, code, message } => error_json(status, code, message),
+    }
+}
+
+priv fn error_json(status: u16, code: str, message: str) -> Response {
+    Response.json(status, ErrorEnvelope {
+        error: ErrorDetail { code: code.clone(), message: message.clone(), status },
+    })
+}

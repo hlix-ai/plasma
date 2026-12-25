@@ -1,0 +1,418 @@
+/// Django-style composable middleware layers wrapping `plasma.Handler`.
+/// Middleware runs once per request for the app/router and attaches request-scoped context
+/// (principal, session, request ID, trace parent) so route handlers stay clean.
+namespace plasma
+
+/// Configuration for `Handler.ErrorHandler`.
+@derive(Copy, Eq, Show)
+pub struct ErrorConfig {
+    pub include_internal_details: bool = false,
+}
+
+/// Normalizes 5xx responses to structured JSON error envelopes and optionally redacts internals.
+pub layer Handler.ErrorHandler(config: ErrorConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        let resp = Handler.handle(req)
+        if resp.status >= 500u16 {
+            let ct = resp.content_type() ?? ""
+            if resp.status == 500u16 && !config.include_internal_details {
+                return HttpError.internal("internal server error").to_response()
+            }
+            if !ct.contains("json") || resp.body.trim().is_empty() {
+                let msg = if resp.body.trim().is_empty() {
+                    status_reason(resp.status)
+                } else {
+                    resp.body.clone()
+                }
+                return HttpError.custom(resp.status, "internal_error", msg).to_response()
+            }
+        }
+        resp
+    }
+}
+
+/// Configuration for `Handler.Cors`.
+@derive(Eq, Show)
+pub struct CorsConfig {
+    pub allow_origins: Vec<str> = ["*"],
+    pub allow_methods: str = "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
+    pub allow_headers: str = "content-type, authorization, x-api-key, x-request-id",
+    pub expose_headers: str = "x-request-id",
+    pub allow_credentials: bool = false,
+    pub max_age_secs: Option<u64> = .Some(600),
+}
+
+priv fn match_cors_origin(config: CorsConfig, origin: str) -> Option<str> {
+    for allowed in config.allow_origins {
+        if allowed == "*" {
+            return if config.allow_credentials { .Some(origin.clone()) } else { .Some("*") }
+        }
+        if allowed == origin {
+            return .Some(origin.clone())
+        }
+    }
+    .None
+}
+
+priv fn apply_cors_headers(move resp: Response, config: CorsConfig, allow_origin: str) -> Response {
+    let out = move resp
+    out = out.with_header("access-control-allow-origin", allow_origin)
+    out = out.with_header("access-control-expose-headers", config.expose_headers)
+    if allow_origin != "*" {
+        out = out.with_header("vary", "Origin")
+    }
+    if config.allow_credentials {
+        out = out.with_header("access-control-allow-credentials", "true")
+    }
+    out
+}
+
+/// Handles CORS preflight (`OPTIONS`) and adds CORS headers to matching requests.
+pub layer Handler.Cors(config: CorsConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        let origin = req.header("origin")
+        if req.method == .OPTIONS && req.header("access-control-request-method").is_some() {
+            let allow_origin = match origin {
+                .Some(o) => match_cors_origin(config, o) ?? "",
+                .None => if !config.allow_origins.is_empty() && config.allow_origins[0] == "*" { "*" } else { "" },
+            }
+            if allow_origin.is_empty() {
+                return HttpError.forbidden("origin not allowed").to_response()
+            }
+            let resp = Response.no_content()
+                .with_header("access-control-allow-methods", config.allow_methods)
+                .with_header("access-control-allow-headers", config.allow_headers)
+            if config.max_age_secs is .Some(secs) {
+                resp = resp.with_header("access-control-max-age", "$secs")
+            }
+            return apply_cors_headers(move resp, config, allow_origin)
+        }
+        let resp = Handler.handle(req)
+        match origin {
+            .Some(o) => match match_cors_origin(config, o) {
+                .Some(allowed) => apply_cors_headers(move resp, config, allowed),
+                .None => resp,
+            },
+            .None => {
+                if config.allow_origins.len() == 1 && config.allow_origins[0] == "*" && !config.allow_credentials {
+                    apply_cors_headers(move resp, config, "*")
+                } else {
+                    resp
+                }
+            },
+        }
+    }
+}
+
+/// Configuration for `Handler.RequestId`.
+@derive(Eq, Show)
+pub struct RequestIdConfig {
+    pub header_name: str = "x-request-id",
+    pub trust_incoming: bool = true,
+}
+
+/// Ensures every request carries a request ID and mirrors it onto the response header.
+pub layer Handler.RequestId(config: RequestIdConfig): Handler needs { Handler, RequestIdGen } {
+    fn handle(req: Request) -> Response {
+        let id = if config.trust_incoming {
+            match req.header(config.header_name) {
+                .Some(existing) if !existing.trim().is_empty() => existing.trim(),
+                _ => RequestIdGen.next_id(),
+            }
+        } else {
+            RequestIdGen.next_id()
+        }
+        let next_req = req.clone().with_request_id(id)
+        let resp = Handler.handle(next_req)
+        resp.with_header(config.header_name, id)
+    }
+}
+
+/// Measures request duration and emits a `TraceEvent` to `TraceSink`.
+pub layer Handler.Tracing: Handler needs { Handler, TraceSink, Clock } {
+    fn handle(req: Request) -> Response {
+        let start = Clock.now_ms()
+        let method = req.method.as_str()
+        let path = req.path.clone()
+        let trace_parent = req.header("traceparent") ?? ""
+        let req_with_tp = if trace_parent.is_empty() {
+            req.clone()
+        } else {
+            req.clone().with_trace_parent(trace_parent)
+        }
+        let req_id = req_with_tp.request_id.clone()
+        let user_id = match req_with_tp.principal {
+            .Some(p) => p.id.clone(),
+            .None => "",
+        }
+        let resp = Handler.handle(req_with_tp)
+        let end = Clock.now_ms()
+        let duration = if end >= start { end - start } else { 0u64 }
+        let out_req_id = if req_id.is_empty() {
+            resp.header("x-request-id") ?? ""
+        } else {
+            req_id
+        }
+        TraceSink.record(TraceEvent {
+            method,
+            path,
+            status: resp.status,
+            duration_ms: duration,
+            request_id: out_req_id,
+            user_id,
+            trace_parent,
+        })
+        resp
+    }
+}
+
+priv fn path_is_public(path_only: str, public_paths: [str]) -> bool {
+    for pattern in public_paths {
+        if pattern.ends_with("*") {
+            let prefix = slice_range(pattern, 0, pattern.len() - 1)
+            if path_only.starts_with(prefix) { return true }
+        } else if normalize_path(path_only) == normalize_path(pattern) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn missing_required_role(p: Principal, required_roles: [str]) -> Option<str> {
+    for role in required_roles {
+        if !p.has_role(role) {
+            return .Some(role.clone())
+        }
+    }
+    .None
+}
+
+/// Configuration for `Handler.BearerAuth`.
+@derive(Eq, Show)
+pub struct BearerAuthConfig {
+    pub public_paths: Vec<str> = [],
+    pub required_roles: Vec<str> = [],
+    pub optional: bool = false,
+}
+
+/// Authenticates requests once via `Authorization: Bearer <token>` and attaches `Principal`.
+pub layer Handler.BearerAuth(config: BearerAuthConfig): Handler needs { Handler, Auth } {
+    fn handle(req: Request) -> Response {
+        let path_only = req.path_only()
+        if path_is_public(path_only, config.public_paths) {
+            return Handler.handle(req)
+        }
+        let raw_auth = req.header("authorization")
+        let token = match raw_auth {
+            .Some(raw) => {
+                if !ascii_lower(raw).starts_with("bearer ") {
+                    if config.optional { return Handler.handle(req) }
+                    return HttpError.unauthorized("expected Bearer authorization scheme").to_response()
+                }
+                let tok = slice_from(raw, 7).trim()
+                if tok.is_empty() {
+                    if config.optional { return Handler.handle(req) }
+                    return HttpError.unauthorized("empty bearer token").to_response()
+                }
+                tok
+            },
+            .None => {
+                if config.optional { return Handler.handle(req) }
+                return HttpError.unauthorized("missing authorization header").to_response()
+            },
+        }
+        let principal: Principal = try {
+            Auth.verify_bearer(token)?
+        } catch {
+            AuthError.Missing => return HttpError.unauthorized("missing bearer token").to_response(),
+            AuthError.Invalid { why } => return HttpError.unauthorized("invalid bearer token: $why").to_response(),
+            AuthError.Forbidden { why } => return HttpError.forbidden(why).to_response(),
+        }
+        if missing_required_role(principal, config.required_roles) is .Some(role) {
+            return HttpError.forbidden("missing required role: $role").to_response()
+        }
+        Handler.handle(req.clone().with_principal(move principal))
+    }
+}
+
+/// Configuration for `Handler.ApiKeyAuth`.
+@derive(Eq, Show)
+pub struct ApiKeyAuthConfig {
+    pub header_name: str = "x-api-key",
+    pub query_param: Option<str> = .None,
+    pub public_paths: Vec<str> = [],
+    pub required_roles: Vec<str> = [],
+    pub optional: bool = false,
+}
+
+/// Authenticates requests via API key header (or optional query param) and attaches `Principal`.
+pub layer Handler.ApiKeyAuth(config: ApiKeyAuthConfig): Handler needs { Handler, Auth } {
+    fn handle(req: Request) -> Response {
+        let path_only = req.path_only()
+        if path_is_public(path_only, config.public_paths) {
+            return Handler.handle(req)
+        }
+        let key_opt: Option<str> = match req.header(config.header_name) {
+            .Some(v) if !v.trim().is_empty() => .Some(v.trim()),
+            _ => match config.query_param {
+                .Some(qname) => {
+                    let parsed = (try Query.parse(req.raw_query())).ok()
+                    match parsed {
+                        .Some(q) => q.get(qname),
+                        .None => .None,
+                    }
+                },
+                .None => .None,
+            },
+        }
+        let .Some(api_key) = key_opt else {
+            if config.optional { return Handler.handle(req) }
+            return HttpError.unauthorized("missing api key").to_response()
+        }
+        let principal: Principal = try {
+            Auth.verify_api_key(api_key)?
+        } catch {
+            AuthError.Missing => return HttpError.unauthorized("missing api key").to_response(),
+            AuthError.Invalid { why } => return HttpError.unauthorized("invalid api key: $why").to_response(),
+            AuthError.Forbidden { why } => return HttpError.forbidden(why).to_response(),
+        }
+        if missing_required_role(principal, config.required_roles) is .Some(role) {
+            return HttpError.forbidden("missing required role: $role").to_response()
+        }
+        Handler.handle(req.clone().with_principal(move principal))
+    }
+}
+
+/// Configuration for `Handler.Session`.
+@derive(Eq, Show)
+pub struct SessionConfig {
+    pub cookie_name: str = "plasma_session",
+    pub path: str = "/",
+    pub http_only: bool = true,
+    pub secure: bool = false,
+    pub same_site: SameSite = .Lax,
+    pub max_age: Option<u64> = .None,
+    pub auto_create: bool = false,
+}
+
+/// Loads/creates server-side sessions using `SessionStore` and attaches `Session` onto `req`.
+pub layer Handler.Session(config: SessionConfig): Handler needs { Handler, SessionStore, RequestIdGen } {
+    fn handle(req: Request) -> Response {
+        let cookie_id = req.cookie(config.cookie_name)
+        let loaded: Option<Session> = match cookie_id {
+            .Some(sid) if !sid.is_empty() => SessionStore.load_session(sid),
+            _ => .None,
+        }
+        let active: Option<Session> = match loaded {
+            .Some(s) => .Some(Session { is_new: false, ..s }),
+            .None => {
+                if config.auto_create {
+                    let fresh = Session.new(RequestIdGen.next_id())
+                    SessionStore.save_session(fresh)
+                    .Some(fresh)
+                } else {
+                    .None
+                }
+            },
+        }
+        let created_id: Option<str> = match active {
+            .Some(s) if s.is_new => .Some(s.id.clone()),
+            _ => .None,
+        }
+        let next_req = match active {
+            .Some(s) => req.clone().with_session(move s),
+            .None => req.clone(),
+        }
+        let resp = Handler.handle(next_req)
+        if created_id is .Some(sid) {
+            resp.with_cookie(Cookie {
+                name: config.cookie_name.clone(),
+                value: sid,
+                path: .Some(config.path.clone()),
+                http_only: config.http_only,
+                secure: config.secure,
+                same_site: .Some(config.same_site),
+                max_age: config.max_age,
+            })
+        } else {
+            resp
+        }
+    }
+}
+
+/// Configuration for `Handler.RateLimit`.
+@derive(Eq, Show)
+pub struct RateLimitConfig {
+    pub max_requests: u64 = 60,
+    pub window_ms: u64 = 60_000,
+    pub key_header: Option<str> = .None,
+}
+
+@derive(Copy)
+priv struct RateWindow {
+    window_start_ms: u64,
+    count: u64,
+}
+
+@derive(Copy)
+priv struct RateDecision {
+    allowed: bool,
+    remaining: u64,
+    reset_secs: u64,
+    retry_after_secs: u64,
+}
+
+/// Fixed-window rate limiter keyed by principal ID, optional header, client IP, or `"global"`.
+pub layer Handler.RateLimit(config: RateLimitConfig): Handler needs { Handler, Clock } {
+    let buckets: std.sync.Mutex<Map<str, RateWindow>> = std.sync.Mutex.new(Map.new())
+    fn handle(req: Request) -> Response {
+        let key: str = if config.key_header is .Some(hname) {
+            req.header(hname) ?? "global"
+        } else if req.principal is .Some(p) {
+            "user:${p.id}"
+        } else if !req.client_ip.is_empty() {
+            "ip:${req.client_ip}"
+        } else {
+            "global"
+        }
+        let now = Clock.now_ms()
+        let window_ms = if config.window_ms == 0 { 1u64 } else { config.window_ms }
+        let decision: RateDecision = buckets.with { mut map =>
+            let current = match map.get_cloned(key) {
+                .Some(win) if now >= win.window_start_ms && (now - win.window_start_ms) < window_ms => win,
+                _ => RateWindow { window_start_ms: now, count: 0u64 },
+            }
+            let elapsed = if now >= current.window_start_ms { now - current.window_start_ms } else { 0u64 }
+            let rem_ms = if elapsed < window_ms { window_ms - elapsed } else { 0u64 }
+            let reset_secs = if rem_ms == 0 { 1u64 } else { (rem_ms + 999u64) / 1000u64 }
+            if current.count >= config.max_requests {
+                RateDecision {
+                    allowed: false,
+                    remaining: 0u64,
+                    reset_secs,
+                    retry_after_secs: reset_secs,
+                }
+            } else {
+                let next_count = current.count + 1
+                map.insert(key.clone(), RateWindow { window_start_ms: current.window_start_ms, count: next_count })
+                RateDecision {
+                    allowed: true,
+                    remaining: config.max_requests - next_count,
+                    reset_secs,
+                    retry_after_secs: 0u64,
+                }
+            }
+        }
+        if !decision.allowed {
+            return HttpError.too_many_requests("rate limit exceeded", decision.retry_after_secs)
+                .to_response()
+                .with_header("x-ratelimit-limit", "${config.max_requests}")
+                .with_header("x-ratelimit-remaining", "0")
+                .with_header("x-ratelimit-reset", "${decision.reset_secs}")
+        }
+        Handler.handle(req)
+            .with_header("x-ratelimit-limit", "${config.max_requests}")
+            .with_header("x-ratelimit-remaining", "${decision.remaining}")
+            .with_header("x-ratelimit-reset", "${decision.reset_secs}")
+    }
+}

@@ -1,0 +1,158 @@
+/// Unit tests for Axum-style extractors, schema + custom validation, and FastAPI 422 wire format.
+namespace plasma
+
+@derive(Eq, Show, std.Json)
+priv struct TodoDraftPayload {
+    title: str,
+    priority: i64,
+    tags: Vec<str> = [],
+}
+
+impl Schema for TodoDraftPayload {
+    fn schema_name() -> str { "TodoDraftPayload" }
+    fn json_schema() -> JsonSchema {
+        JsonSchema.object("TodoDraftPayload")
+            .required_field("title", JsonSchema.string().with_min_length(3).with_max_length(50))
+            .required_field("priority", JsonSchema.integer().with_minimum(1).with_maximum(5))
+            .optional_field("tags", JsonSchema.array(JsonSchema.string().with_min_length(1)).with_max_items(3))
+    }
+}
+
+impl Validate for TodoDraftPayload {
+    fn validate(value: TodoDraftPayload, mut v: Validator) {
+        if value.title.contains("forbidden") {
+            v.add(["body", "title"], "value_error", "Title must not contain 'forbidden'")
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PageQueryParams {
+    limit: u64,
+    offset: u64,
+}
+
+impl FromQuery for PageQueryParams {
+    fn from_query(q: Query) -> PageQueryParams fails { HttpError } {
+        let limit = match q.get("limit") {
+            .Some(raw) => try { std.num.parse_u64(raw)? } catch {
+                std.Malformed { .. } => fail HttpError.validation_one(["query", "limit"], "int_parsing", "Expected integer"),
+                std.Overflow { .. } => fail HttpError.validation_one(["query", "limit"], "int_overflow", "Out of range"),
+            },
+            .None => 20u64,
+        }
+        let offset = match q.get("offset") {
+            .Some(raw) => try { std.num.parse_u64(raw)? } catch {
+                std.Malformed { .. } => fail HttpError.validation_one(["query", "offset"], "int_parsing", "Expected integer"),
+                std.Overflow { .. } => fail HttpError.validation_one(["query", "offset"], "int_overflow", "Out of range"),
+            },
+            .None => 0u64,
+        }
+        PageQueryParams { limit, offset }
+    }
+}
+
+test "path query header cookie and form extractors decode valid values" {
+    let ctx = Context {
+        req: Request {
+            method: .POST,
+            path: "/items/42?search=hello+world&active=true&tag=a&tag=b",
+            headers: [
+                Header { name: "x-count", value: "9" },
+                Header { name: "authorization", value: "Bearer secret-tok" },
+                Header { name: "cookie", value: "session=s-99" },
+            ],
+            body: "name=Ada+Lovelace&score=100&notify=yes",
+        },
+        params: [PathEntry { name: "id", value: "42" }, PathEntry { name: "slug", value: "hello-world" }],
+    }
+    assert Path.u64(ctx, "id")? == 42
+    assert Path.str(ctx, "slug")? == "hello-world"
+    assert Query.str(ctx, "search")? == "hello world"
+    assert Query.bool_or(ctx, "active", false)?
+    assert Query.all(ctx, "tag")? == ["a", "b"]
+    assert Query.u64_or(ctx, "page", 1)? == 1
+    assert Query.extract<PageQueryParams>(ctx)? == PageQueryParams { limit: 20, offset: 0 }
+    assert Header.u64(ctx, "x-count")? == 9
+    assert Header.bearer(ctx) == .Some("secret-tok")
+    assert Cookie.require(ctx, "session")? == "s-99"
+
+    let form = Form.extract(ctx)?
+    assert form.require("name")? == "Ada Lovelace"
+    assert form.u64("score")? == 100
+    assert form.bool_or("notify", false)?
+}
+
+test "invalid json schema accumulates multiple 422 issues with exact fastapi wire keys" {
+    let bad_ctx = Context.from_request(Request {
+        method: .POST,
+        path: "/todos",
+        body: r#"{"title":"hi","priority":9,"tags":["ok","a","b","c"]}"#,
+    })
+    let outcome: Result<TodoDraftPayload, HttpError> = try {
+        Json.extract_strict<TodoDraftPayload>(bad_ctx)?
+    }
+    let .Err(err) = outcome else { fail HttpError.internal("expected 422 validation error") }
+    assert err.status() == 422
+    let resp = err.to_response()
+    assert resp.status == 422
+    assert resp.content_type() == .Some("application/json")
+    // Verify wire key is literally "type" as required by FastAPI 422 format.
+    assert resp.body.contains(r#""type":"string_too_short""#)
+    assert resp.body.contains(r#""type":"less_than_equal""#)
+    assert resp.body.contains(r#""type":"too_long""#)
+
+    let issues = parse_validation_response(resp.body)?
+    assert issues.len() == 3
+    assert issues[0].loc == ["body", "title"]
+    assert issues[0].kind == "string_too_short"
+    assert issues[1].loc == ["body", "priority"]
+    assert issues[1].kind == "less_than_equal"
+    assert issues[2].loc == ["body", "tags"]
+    assert issues[2].kind == "too_long"
+}
+
+test "custom validator runs after schema validation and returns 422" {
+    let ctx = Context.from_request(Request {
+        method: .POST,
+        path: "/todos",
+        body: r#"{"title":"forbidden task","priority":2,"tags":["work"]}"#,
+    })
+    let outcome: Result<TodoDraftPayload, HttpError> = try {
+        Json.extract_strict<TodoDraftPayload>(ctx)?
+    }
+    let .Err(err) = outcome else { fail HttpError.internal("expected custom validation error") }
+    let issues = parse_validation_response(err.to_response().body)?
+    assert issues.len() == 1
+    assert issues[0].loc == ["body", "title"]
+    assert issues[0].kind == "value_error"
+}
+
+test "missing required params and malformed json produce 422 errors" {
+    let empty_ctx = Context.from_request(Request.new(.GET, "/items?limit=notanumber"))
+    let q_err: Result<u64, HttpError> = try { Query.u64(empty_ctx, "limit")? }
+    let .Err(qe) = q_err else { fail HttpError.internal("expected query error") }
+    let qi = parse_validation_response(qe.to_response().body)?
+    assert qi[0].loc == ["query", "limit"]
+    assert qi[0].kind == "int_parsing"
+
+    let bad_json_ctx = Context.from_request(Request { method: .POST, path: "/todos", body: "{broken" })
+    let j_err: Result<TodoDraftPayload, HttpError> = try { Json.extract_strict<TodoDraftPayload>(bad_json_ctx)? }
+    let .Err(je) = j_err else { fail HttpError.internal("expected json error") }
+    assert je.status() == 422
+    let ji = parse_validation_response(je.to_response().body)?
+    assert ji[0].loc == ["body"]
+    assert ji[0].kind == "json_invalid"
+}
+
+test "validator helpers cover email slug range and enum checks" {
+    let v = Validator.new()
+    v.email_like(["body", "email"], "bad-email")
+    v.email_like(["body", "good_email"], "mo@example.com")
+    v.ascii_alnum_dash(["body", "slug"], "bad slug!")
+    v.ascii_alnum_dash(["body", "good_slug"], "good-slug_1")
+    v.one_of(["body", "role"], "super", ["user", "admin"])
+    v.range_u64(["body", "age"], 5, 18, 120)
+    assert !v.is_valid()
+    assert v.issues().len() == 4
+}

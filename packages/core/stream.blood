@@ -1,0 +1,298 @@
+/// Streaming responses and Server-Sent Events (SSE) as plain values.
+namespace plasma
+
+/// A single Server-Sent Event frame.
+@derive(Eq, Show, std.Json)
+pub struct SseEvent {
+    pub event: str = "",
+    pub data: str = "",
+    pub id: str = "",
+    pub retry_ms: Option<u64> = .None,
+    pub comment: str = "",
+}
+
+/// Encodes `ev` into standard `text/event-stream` wire format.
+pub fn SseEvent.encode(ev: SseEvent) -> str {
+    let out: str = ""
+    if !ev.comment.is_empty() {
+        let lines = ev.comment.split("\n")
+        for line in lines {
+            out.push(": ")
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    if !ev.id.is_empty() {
+        out.push("id: ")
+        out.push(ev.id)
+        out.push("\n")
+    }
+    if !ev.event.is_empty() {
+        out.push("event: ")
+        out.push(ev.event)
+        out.push("\n")
+    }
+    if ev.retry_ms is .Some(ms) {
+        out.push("retry: ")
+        std.text.push_u64(mut out, ms)
+        out.push("\n")
+    }
+    if !ev.data.is_empty() || (ev.comment.is_empty() && ev.id.is_empty() && ev.event.is_empty() && ev.retry_ms.is_none()) {
+        let lines = ev.data.split("\n")
+        for line in lines {
+            out.push("data: ")
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out.push("\n")
+    out
+}
+
+/// Builds an unnamed SSE data event.
+pub fn sse_data(data: str) -> SseEvent {
+    SseEvent { data: data.clone() }
+}
+
+/// Builds a named SSE event with plain-text `data`.
+pub fn sse_event(event: str, data: str) -> SseEvent {
+    SseEvent { event: event.clone(), data: data.clone() }
+}
+
+/// Builds a named SSE event with JSON-encoded `value`.
+pub fn sse_json<T: std.Json>(event: str, value: T) -> SseEvent {
+    SseEvent { event: event.clone(), data: std.json.encode(value) }
+}
+
+/// Builds an SSE comment frame (commonly used for keep-alive pings).
+pub fn sse_comment(text: str) -> SseEvent {
+    SseEvent { comment: text.clone() }
+}
+
+/// Builder for Server-Sent Event responses.
+pub struct SseStream {
+    priv events: Vec<SseEvent>,
+    priv extra_headers: Vec<Header>,
+}
+
+/// Creates a new empty SSE stream builder.
+pub fn SseStream.new() -> SseStream {
+    SseStream { events: [], extra_headers: [] }
+}
+
+/// Appends `ev` to the SSE stream.
+pub fn SseStream.push(mut s: SseStream, move ev: SseEvent) {
+    s.events.push(move ev)
+}
+
+/// Appends a named plain-text event.
+pub fn SseStream.emit(mut s: SseStream, event: str, data: str) {
+    s.events.push(sse_event(event, data))
+}
+
+/// Appends a named event with an explicit SSE `id`.
+pub fn SseStream.emit_with_id(mut s: SseStream, id: str, event: str, data: str) {
+    s.events.push(SseEvent { id: id.clone(), event: event.clone(), data: data.clone() })
+}
+
+/// Appends a named JSON event.
+pub fn SseStream.emit_json<T: std.Json>(mut s: SseStream, event: str, value: T) {
+    s.events.push(sse_json(event, value))
+}
+
+/// Appends a comment / keep-alive line.
+pub fn SseStream.comment(mut s: SseStream, text: str) {
+    s.events.push(sse_comment(text))
+}
+
+/// Sets a `retry:` directive event in milliseconds.
+pub fn SseStream.retry(mut s: SseStream, retry_ms: u64) {
+    s.events.push(SseEvent { retry_ms: .Some(retry_ms) })
+}
+
+/// Adds a custom response header to the SSE stream.
+pub fn SseStream.with_header(move s: SseStream, name: str, value: str) -> SseStream {
+    let next = s.extra_headers
+    next.push(Header { name: name.clone(), value: value.clone() })
+    SseStream { extra_headers: move next, ..s }
+}
+
+/// Finalizes the SSE stream into a streaming HTTP 200 `text/event-stream` response.
+pub fn SseStream.finish(move s: SseStream) -> Response {
+    let resp = Response.sse(s.events)
+    for h in move s.extra_headers {
+        resp = resp.with_header(h.name, h.value)
+    }
+    resp
+}
+
+/// Builds a streaming HTTP 200 `text/event-stream` response from `events`.
+pub fn Response.sse(events: [SseEvent]) -> Response {
+    let chunks: Vec<str> = []
+    let body: str = ""
+    for ev in events {
+        let encoded = ev.encode()
+        body.push(encoded)
+        chunks.push(encoded)
+    }
+    Response {
+        status: 200,
+        headers: [
+            Header { name: "content-type", value: "text/event-stream; charset=utf-8" },
+            Header { name: "cache-control", value: "no-cache" },
+            Header { name: "x-accel-buffering", value: "no" },
+        ],
+        body,
+        chunks: move chunks,
+        is_stream: true,
+    }
+}
+
+/// Reads the `Last-Event-ID` header from `ctx`, if present.
+pub fn last_event_id(ctx: Context) -> Option<str> {
+    ctx.req.header("last-event-id")
+}
+
+/// Parses a `text/event-stream` body back into `Vec<SseEvent>`.
+pub fn parse_sse_events(raw: str) -> Vec<SseEvent> {
+    let out: Vec<SseEvent> = []
+    let event: str = ""
+    let id: str = ""
+    let data: str = ""
+    let has_data = false
+    let comment: str = ""
+    let retry_ms: Option<u64> = .None
+    let saw_field = false
+
+    let lines = raw.split("\n")
+    for raw_line in lines {
+        let line = if raw_line.ends_with("\r") {
+            slice_range(raw_line, 0, raw_line.len() - 1)
+        } else {
+            raw_line.clone()
+        }
+        if line.is_empty() {
+            if saw_field {
+                out.push(SseEvent { event, data, id, retry_ms, comment })
+                event = ""
+                id = ""
+                data = ""
+                has_data = false
+                comment = ""
+                retry_ms = .None
+                saw_field = false
+            }
+            continue
+        }
+        if line.starts_with(":") {
+            let text = strip_leading_space(slice_from(line, 1))
+            if !comment.is_empty() { comment.push("\n") }
+            comment.push(text)
+            saw_field = true
+            continue
+        }
+        let colon = try { line.find(":")? } catch { NotFound => line.len() }
+        let field = slice_range(line, 0, colon)
+        let value = if colon < line.len() {
+            strip_leading_space(slice_from(line, colon + 1))
+        } else {
+            ""
+        }
+        match field {
+            "event" => {
+                event = value
+                saw_field = true
+            },
+            "id" => {
+                id = value
+                saw_field = true
+            },
+            "data" => {
+                if has_data { data.push("\n") }
+                data.push(value)
+                has_data = true
+                saw_field = true
+            },
+            "retry" => {
+                if (try std.num.parse_u64(value)).ok() is .Some(ms) {
+                    retry_ms = .Some(ms)
+                }
+                saw_field = true
+            },
+            _ => {},
+        }
+    }
+    if saw_field {
+        out.push(SseEvent { event, data, id, retry_ms, comment })
+    }
+    out
+}
+
+/// Builder for generic chunked streaming responses (plain text, NDJSON, etc.).
+pub struct ChunkStream {
+    priv chunks: Vec<str>,
+    priv status: u16,
+    priv content_type: str,
+    priv headers: Vec<Header>,
+}
+
+/// Creates a chunked stream with `content_type`.
+pub fn ChunkStream.new(content_type: str) -> ChunkStream {
+    ChunkStream { chunks: [], status: 200, content_type: content_type.clone(), headers: [] }
+}
+
+/// Creates an `application/x-ndjson` chunked stream.
+pub fn ChunkStream.ndjson() -> ChunkStream {
+    ChunkStream.new("application/x-ndjson")
+}
+
+/// Overrides the HTTP status code on `s`.
+pub fn ChunkStream.with_status(move s: ChunkStream, status: u16) -> ChunkStream {
+    ChunkStream { status, ..s }
+}
+
+/// Adds a header to `s`.
+pub fn ChunkStream.with_header(move s: ChunkStream, name: str, value: str) -> ChunkStream {
+    let next = s.headers
+    next.push(Header { name: name.clone(), value: value.clone() })
+    ChunkStream { headers: move next, ..s }
+}
+
+/// Appends a raw text chunk.
+pub fn ChunkStream.write(mut s: ChunkStream, chunk: str) {
+    s.chunks.push(chunk.clone())
+}
+
+/// Appends a line terminated by `\n`.
+pub fn ChunkStream.write_line(mut s: ChunkStream, line: str) {
+    s.chunks.push("$line\n")
+}
+
+/// Appends a JSON-encoded value followed by `\n` (NDJSON).
+pub fn ChunkStream.write_json_line<T: std.Json>(mut s: ChunkStream, value: T) {
+    let encoded = std.json.encode(value)
+    s.chunks.push("$encoded\n")
+}
+
+/// Finalizes the stream into a streaming `Response`.
+pub fn ChunkStream.finish(move s: ChunkStream) -> Response {
+    let body: str = ""
+    for chunk in s.chunks {
+        body.push(chunk)
+    }
+    let resp = Response {
+        status: s.status,
+        headers: [Header { name: "content-type", value: s.content_type }],
+        body,
+        chunks: move s.chunks,
+        is_stream: true,
+    }
+    for h in move s.headers {
+        resp = resp.with_header(h.name, h.value)
+    }
+    resp
+}
+
+priv fn strip_leading_space(s: str) -> str {
+    if s.starts_with(" ") { slice_from(s, 1) } else { s.clone() }
+}

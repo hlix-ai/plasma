@@ -1,0 +1,54 @@
+/// Unit tests for SSE event encoding, parsing, SseStream, Last-Event-ID, and ChunkStream.
+namespace plasma
+
+@derive(Eq, Show, std.Json)
+priv struct StreamTick {
+    seq: u64,
+    text: str,
+}
+
+test "sse event encode and parse round trip multiline data comments id and retry" {
+    let stream = SseStream.new()
+    stream.comment("keep-alive")
+    stream.retry(2500)
+    stream.emit_with_id("1", "message", "line1\nline2")
+    stream.emit_json("tick", StreamTick { seq: 2, text: "ok" })
+
+    let resp = stream.finish()
+    assert resp.status == 200
+    assert resp.is_stream
+    assert resp.chunks.len() == 4
+    assert resp.header("content-type") == .Some("text/event-stream; charset=utf-8")
+    assert resp.header("cache-control") == .Some("no-cache")
+
+    let parsed = parse_sse_events(resp.body)
+    assert parsed.len() == 4
+    assert parsed[0].comment == "keep-alive"
+    assert parsed[1].retry_ms == .Some(2500)
+    assert parsed[2].id == "1"
+    assert parsed[2].event == "message"
+    assert parsed[2].data == "line1\nline2"
+    assert parsed[3].event == "tick"
+    assert std.json.decode<StreamTick>(parsed[3].data)? == StreamTick { seq: 2, text: "ok" }
+}
+
+test "chunk stream builds ndjson responses with individual chunks" {
+    let s = ChunkStream.ndjson()
+    s.write_json_line(StreamTick { seq: 1, text: "a" })
+    s.write_json_line(StreamTick { seq: 2, text: "b" })
+    let resp = s.finish()
+    assert resp.status == 200
+    assert resp.is_stream
+    assert resp.header("content-type") == .Some("application/x-ndjson")
+    assert resp.chunks.len() == 2
+    assert resp.body == "{\"seq\":1,\"text\":\"a\"}\n{\"seq\":2,\"text\":\"b\"}\n"
+}
+
+test "last event id reads header case insensitively" {
+    let ctx = Context.from_request(Request {
+        method: .GET,
+        path: "/events",
+        headers: [Header { name: "Last-Event-ID", value: "evt-42" }],
+    })
+    assert last_event_id(ctx) == .Some("evt-42")
+}

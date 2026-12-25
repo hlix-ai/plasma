@@ -1,0 +1,61 @@
+/// End-to-end offline TestClient tests exercising JSON, form, cookies, SSE, and 422 assertions.
+namespace plasma
+
+@derive(Eq, Show, std.Json)
+priv struct EchoMsg {
+    msg: str,
+}
+
+priv layer ClientTestHandler: Handler {
+    fn handle(req: Request) -> Response {
+        let r = Router.new()
+            .with_info("Client Test", "0.1.0", "")
+            .route(Route.post("echo", "/echo"))
+            .route(Route.get("events", "/events"))
+        r.dispatch(req) { name, ctx =>
+            try {
+                match name {
+                    "echo" => {
+                        let body = Json.extract<EchoMsg>(ctx)?
+                        Response.json(201, body)
+                    },
+                    "events" => {
+                        let s = SseStream.new()
+                        s.emit_with_id("1", "hi", "world")
+                        s.finish()
+                    },
+                    _ => Response.not_found("nope"),
+                }
+            }
+        }
+    }
+}
+
+test "test client supports json post 422 assertions and sse parsing without sockets" {
+    provide { ClientTestHandler } {
+        let created = TestClient.post("/echo")
+            .json(EchoMsg { msg: "plasma" })
+            .send()
+        assert created.is_success()
+        assert created.status() == 201
+        assert created.json<EchoMsg>()? == EchoMsg { msg: "plasma" }
+
+        let invalid = TestClient.post("/echo")
+            .raw_json("{bad")
+            .send()
+        assert invalid.is_client_error()
+        assert invalid.status() == 422
+        let issues = invalid.validation_errors()?
+        assert issues.len() == 1
+        assert issues[0].kind == "json_invalid"
+
+        let stream = TestClient.get("/events").send()
+        assert stream.status() == 200
+        assert stream.chunks().len() == 1
+        let evs = stream.sse_events()
+        assert evs.len() == 1
+        assert evs[0].id == "1"
+        assert evs[0].event == "hi"
+        assert evs[0].data == "world"
+    }
+}

@@ -1,0 +1,88 @@
+/// Unit tests for plain-value HTTP primitives, cookies, headers, and query helpers.
+namespace plasma
+
+test "method conversion round trips case insensitively" {
+    assert Method.from_str("get") == .Some(.GET)
+    assert Method.from_str("POST") == .Some(.POST)
+    assert Method.from_str("Patch") == .Some(.PATCH)
+    assert Method.from_str("DELETE") == .Some(.DELETE)
+    assert Method.from_str("INVALID") == .None
+    assert Method.OPTIONS.as_str() == "OPTIONS"
+    assert Method.HEAD.as_lower() == "head"
+}
+
+test "cookie header parsing and set-cookie serialization" {
+    let parsed = Cookie.parse_header("session=abc123; theme=dark; empty=")
+    assert parsed.len() == 3
+    assert parsed[0] == ("session", "abc123")
+    assert parsed[1] == ("theme", "dark")
+    assert parsed[2] == ("empty", "")
+
+    let c = Cookie {
+        name: "sid",
+        value: "xyz",
+        path: .Some("/"),
+        domain: .Some("example.com"),
+        max_age: .Some(3600),
+        http_only: true,
+        secure: true,
+        same_site: .Some(.Strict),
+    }
+    let header = c.to_header_value()
+    assert header == "sid=xyz; Path=/; Domain=example.com; Max-Age=3600; HttpOnly; Secure; SameSite=Strict"
+}
+
+test "request header lookup is case insensitive and supports multiple cookies" {
+    let req = Request {
+        method: .GET,
+        path: "/search?q=blood+lang&page=2",
+        headers: [
+            Header { name: "X-Custom-Token", value: "tok-1" },
+            Header { name: "Cookie", value: "a=1; b=two" },
+            Header { name: "cookie", value: "c=3" },
+        ],
+    }
+    assert req.header("x-custom-token") == .Some("tok-1")
+    assert req.header("MISSING") == .None
+    assert req.cookie("a") == .Some("1")
+    assert req.cookie("b") == .Some("two")
+    assert req.cookie("c") == .Some("3")
+    assert req.cookie("d") == .None
+    assert req.path_only() == "/search"
+    assert req.raw_query() == "q=blood+lang&page=2"
+}
+
+test "response builders support replacing headers and adding multiple set-cookies" {
+    let resp = Response.ok("hello")
+        .with_header("x-id", "1")
+        .with_header("X-ID", "2")
+        .with_cookie(Cookie.new("a", "1"))
+        .with_cookie(Cookie.new("b", "2"))
+    assert resp.status == 200
+    assert resp.header("x-id") == .Some("2")
+    assert resp.headers_all("x-id").len() == 1
+    assert resp.headers_all("set-cookie") == ["a=1", "b=2"]
+    assert resp.content_type() == .Some("text/plain; charset=utf-8")
+
+    let redir = Response.redirect(302, "/login")
+    assert redir.status == 302
+    assert redir.header("location") == .Some("/login")
+
+    let nc = Response.no_content()
+    assert nc.status == 204
+    assert nc.body.is_empty()
+}
+
+test "session get set remove tracks dirty state" {
+    let s = Session.new("sess-1")
+    assert s.is_new
+    assert !s.dirty
+    s.set("user", "mo")
+    assert s.dirty
+    assert s.get("user") == .Some("mo")
+    s.set("user", "alex")
+    assert s.get("user") == .Some("alex")
+    assert s.remove("user") == .Some("alex")
+    assert s.get("user") == .None
+    assert s.remove("missing") == .None
+}

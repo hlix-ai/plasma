@@ -1,0 +1,192 @@
+/// In-memory offline `TestClient` for testing Plasma routes, middleware, services,
+/// SSE streams, 422 validation payloads, and OpenAPI specs without opening sockets.
+namespace plasma
+
+/// Entry point constructors for building offline test requests.
+@derive(Copy)
+pub struct TestClient {}
+
+/// Builder for an in-memory HTTP request.
+pub struct TestRequest {
+    priv req: Request,
+    priv queries: Vec<(str, str)>,
+}
+
+/// Wrapper around a `Response` with ergonomic test assertions and decoders.
+pub struct TestResponse {
+    pub response: Response,
+}
+
+/// Starts a `GET` test request.
+pub fn TestClient.get(path: str) -> TestRequest { TestRequest.new(.GET, path) }
+
+/// Starts a `POST` test request.
+pub fn TestClient.post(path: str) -> TestRequest { TestRequest.new(.POST, path) }
+
+/// Starts a `PUT` test request.
+pub fn TestClient.put(path: str) -> TestRequest { TestRequest.new(.PUT, path) }
+
+/// Starts a `PATCH` test request.
+pub fn TestClient.patch(path: str) -> TestRequest { TestRequest.new(.PATCH, path) }
+
+/// Starts a `DELETE` test request.
+pub fn TestClient.delete(path: str) -> TestRequest { TestRequest.new(.DELETE, path) }
+
+/// Starts an `OPTIONS` test request.
+pub fn TestClient.options(path: str) -> TestRequest { TestRequest.new(.OPTIONS, path) }
+
+/// Starts a `HEAD` test request.
+pub fn TestClient.head(path: str) -> TestRequest { TestRequest.new(.HEAD, path) }
+
+/// Starts a test request for an arbitrary `Method`.
+pub fn TestRequest.new(method: Method, path: str) -> TestRequest {
+    TestRequest { req: Request.new(method, path), queries: [] }
+}
+
+/// Sets a request header (replacing any previous header with the same name).
+pub fn TestRequest.header(move tr: TestRequest, name: str, value: str) -> TestRequest {
+    TestRequest { req: tr.req.with_header(name, value), ..tr }
+}
+
+/// Sets an `Authorization: Bearer <token>` header.
+pub fn TestRequest.bearer(move tr: TestRequest, token: str) -> TestRequest {
+    tr.header("authorization", "Bearer $token")
+}
+
+/// Sets an API-key header.
+pub fn TestRequest.api_key(move tr: TestRequest, header_name: str, key: str) -> TestRequest {
+    tr.header(header_name, key)
+}
+
+/// Adds a cookie to the `Cookie` request header.
+pub fn TestRequest.cookie(move tr: TestRequest, name: str, value: str) -> TestRequest {
+    let existing = tr.req.header("cookie") ?? ""
+    let next = if existing.is_empty() {
+        "$name=$value"
+    } else {
+        "$existing; $name=$value"
+    }
+    tr.header("cookie", next)
+}
+
+/// Appends a query parameter (percent-encoded on send).
+pub fn TestRequest.query(move tr: TestRequest, name: str, value: str) -> TestRequest {
+    let queries = tr.queries
+    queries.push((name.clone(), value.clone()))
+    TestRequest { queries: move queries, ..tr }
+}
+
+/// Encodes `value` as JSON and sets `content-type: application/json`.
+pub fn TestRequest.json<T: std.Json>(move tr: TestRequest, value: T) -> TestRequest {
+    tr.raw_json(std.json.encode(value))
+}
+
+/// Sets a raw JSON body and `content-type: application/json`.
+pub fn TestRequest.raw_json(move tr: TestRequest, raw: str) -> TestRequest {
+    let next = tr.req.with_header("content-type", "application/json")
+    TestRequest { req: Request { body: raw.clone(), ..next }, ..tr }
+}
+
+/// Encodes `pairs` as `application/x-www-form-urlencoded` and sets the content type.
+pub fn TestRequest.form(move tr: TestRequest, pairs: [(str, str)]) -> TestRequest {
+    let encoded = encode_form_pairs(pairs)
+    let next = tr.req.with_header("content-type", "application/x-www-form-urlencoded")
+    TestRequest { req: Request { body: encoded, ..next }, ..tr }
+}
+
+/// Sets a raw text body.
+pub fn TestRequest.body(move tr: TestRequest, raw: str) -> TestRequest {
+    TestRequest { req: Request { body: raw.clone(), ..tr.req }, ..tr }
+}
+
+/// Sets the simulated client IP address.
+pub fn TestRequest.client_ip(move tr: TestRequest, ip: str) -> TestRequest {
+    TestRequest { req: Request { client_ip: ip.clone(), ..tr.req }, ..tr }
+}
+
+/// Sets a W3C `traceparent` header.
+pub fn TestRequest.trace_parent(move tr: TestRequest, tp: str) -> TestRequest {
+    tr.header("traceparent", tp)
+}
+
+/// Builds the finalized `Request` without dispatching it.
+pub fn TestRequest.build(move tr: TestRequest) -> Request {
+    if tr.queries.is_empty() {
+        return tr.req
+    }
+    let sep = if tr.req.path.contains("?") { "&" } else { "?" }
+    let encoded = encode_form_pairs(tr.queries)
+    let full_path = "${tr.req.path}$sep$encoded"
+    Request { path: full_path, ..tr.req }
+}
+
+/// Dispatches the request through the provided `plasma.Handler` service in-memory.
+pub fn TestRequest.send(move tr: TestRequest) -> TestResponse needs { Handler } {
+    TestResponse { response: Handler.handle(tr.build()) }
+}
+
+/// Dispatches the request directly to a pure `Request -> Response` function.
+pub fn TestRequest.send_to(move tr: TestRequest, handle: Request -> Response) -> TestResponse {
+    TestResponse { response: handle(tr.build()) }
+}
+
+/// Returns the HTTP status code.
+pub fn TestResponse.status(r: TestResponse) -> u16 { r.response.status }
+
+/// Returns the response body string.
+pub fn TestResponse.body(r: TestResponse) -> str { r.response.body.clone() }
+
+/// Returns the first header value matching `name` (case-insensitive).
+pub fn TestResponse.header(r: TestResponse, name: str) -> Option<str> { r.response.header(name) }
+
+/// Returns all header values matching `name` (case-insensitive).
+pub fn TestResponse.headers_all(r: TestResponse, name: str) -> Vec<str> { r.response.headers_all(name) }
+
+/// Returns all `Set-Cookie` header values.
+pub fn TestResponse.set_cookies(r: TestResponse) -> Vec<str> { r.response.headers_all("set-cookie") }
+
+/// Decodes the response body as JSON into `T`.
+pub fn TestResponse.json<T: std.Json>(r: TestResponse) -> T fails { std.json.Bad } {
+    std.json.decode<T>(r.response.body)?
+}
+
+/// Parses a FastAPI-compatible 422 validation error response body.
+pub fn TestResponse.validation_errors(r: TestResponse) -> Vec<ValidationIssue> fails { std.json.Bad } {
+    parse_validation_response(r.response.body)?
+}
+
+/// Parses an SSE response body into `Vec<SseEvent>`.
+pub fn TestResponse.sse_events(r: TestResponse) -> Vec<SseEvent> {
+    parse_sse_events(r.response.body)
+}
+
+/// Returns the streamed chunks on `r`.
+pub fn TestResponse.chunks(r: TestResponse) -> Vec<str> {
+    r.response.chunks.clone()
+}
+
+/// Returns true for 2xx responses.
+pub fn TestResponse.is_success(r: TestResponse) -> bool {
+    r.response.status >= 200u16 && r.response.status < 300u16
+}
+
+/// Returns true for 4xx responses.
+pub fn TestResponse.is_client_error(r: TestResponse) -> bool {
+    r.response.status >= 400u16 && r.response.status < 500u16
+}
+
+/// Returns true for 5xx responses.
+pub fn TestResponse.is_server_error(r: TestResponse) -> bool {
+    r.response.status >= 500u16
+}
+
+priv fn encode_form_pairs(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        std.enc.push_percent(mut out, pairs[i].0, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, pairs[i].1, .Form)
+    }
+    out
+}

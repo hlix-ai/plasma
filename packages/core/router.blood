@@ -269,10 +269,41 @@ pub fn Router.validate(r: Router) fails { RouteConflict } {
             fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "path must start with '/'" }
         }
         let segs = split_segments(ri.path)
+        let seen_params: Set<str> = Set.new()
         for s_idx in 0..segs.len() {
             let seg = segs[s_idx]
-            if seg.starts_with("{*") && s_idx + 1 != segs.len() {
-                fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "wildcard segment must be last" }
+            if seg.starts_with("{*") {
+                if !seg.ends_with("}") || seg.len() <= 3 {
+                    fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "empty or malformed wildcard segment" }
+                }
+                if s_idx + 1 != segs.len() {
+                    fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "wildcard segment must be last" }
+                }
+                let pname = slice_range(seg, 2, seg.len() - 1)
+                if !seen_params.insert(pname) {
+                    fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "duplicate parameter name" }
+                }
+            } else if seg.starts_with("{") {
+                if !seg.ends_with("}") || seg.len() <= 2 {
+                    fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "empty or malformed parameter segment" }
+                }
+                let pname = slice_range(seg, 1, seg.len() - 1)
+                if pname.contains("{") || pname.contains("}") {
+                    fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "nested braces in parameter segment" }
+                }
+                if !seen_params.insert(pname) {
+                    fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "duplicate parameter name" }
+                }
+            } else if seg.starts_with(":") {
+                if seg.len() <= 1 {
+                    fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "empty colon parameter name" }
+                }
+                let pname = slice_from(seg, 1)
+                if !seen_params.insert(pname) {
+                    fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "duplicate parameter name" }
+                }
+            } else if seg.contains("{") || seg.contains("}") {
+                fail RouteConflict.InvalidPattern { path: ri.path.clone(), reason: "unmatched brace in literal segment" }
             }
         }
         for j in (i + 1)..r.routes.len() {
@@ -293,7 +324,7 @@ pub fn Router.validate(r: Router) fails { RouteConflict } {
 pub fn Router.openapi_spec(r: Router) -> OpenApiSpec {
     let ops: Vec<OperationSpec> = []
     for route in r.routes {
-        ops.push(route.spec.clone())
+        ops.push(OperationSpec { path: openapi_path(route.spec.path), ..route.spec.clone() })
     }
     OpenApiSpec {
         info: r.info.clone(),
@@ -323,45 +354,49 @@ pub fn Router.dispatch(r: Router, req: Request, on_route: (str, Context) -> Resu
     let req_path = normalize_path(req.path_only())
 
     if r.docs.enabled && (req.method == .GET || req.method == .HEAD) {
-        if req_path == normalize_path(r.docs.openapi_path) {
+        if !r.docs.openapi_path.is_empty() && req_path == normalize_path(r.docs.openapi_path) {
             let resp = Response.json_raw(200, r.openapi_json())
             return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
         }
-        if req_path == normalize_path(r.docs.swagger_path) {
+        if !r.docs.swagger_path.is_empty() && req_path == normalize_path(r.docs.swagger_path) {
             let resp = Response.html(200, render_swagger_html(r.info.title, r.docs.openapi_path))
             return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
         }
-        if req_path == normalize_path(r.docs.redoc_path) {
+        if !r.docs.redoc_path.is_empty() && req_path == normalize_path(r.docs.redoc_path) {
             let resp = Response.html(200, render_redoc_html(r.info.title, r.docs.openapi_path))
             return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
         }
     }
 
     let best_idx: Option<u64> = .None
-    let best_score: u64 = 0
+    let best_score: Vec<u8> = []
+    let best_wild = false
     let best_params: Vec<PathEntry> = []
     let head_fallback_idx: Option<u64> = .None
-    let head_fallback_score: u64 = 0
+    let head_fallback_score: Vec<u8> = []
+    let head_fallback_wild = false
     let head_fallback_params: Vec<PathEntry> = []
     let allowed_methods: Vec<Method> = []
 
     for i in 0..r.routes.len() {
         let spec = r.routes[i].spec
         let matched = match_pattern(spec.path, req_path)
-        if matched is .Some((score, params)) {
+        if matched is .Some((score, is_wild, params)) {
             if !method_in_list(allowed_methods, spec.method) {
                 allowed_methods.push(spec.method)
             }
             if spec.method == req.method {
-                if best_idx.is_none() || score > best_score {
+                if best_idx.is_none() || compare_specificity(score, is_wild, best_score, best_wild) is .Greater {
                     best_idx = .Some(i)
-                    best_score = score
+                    best_score = move score
+                    best_wild = is_wild
                     best_params = move params
                 }
             } else if req.method == .HEAD && spec.method == .GET {
-                if head_fallback_idx.is_none() || score > head_fallback_score {
+                if head_fallback_idx.is_none() || compare_specificity(score, is_wild, head_fallback_score, head_fallback_wild) is .Greater {
                     head_fallback_idx = .Some(i)
-                    head_fallback_score = score
+                    head_fallback_score = move score
+                    head_fallback_wild = is_wild
                     head_fallback_params = move params
                 }
             }
@@ -432,11 +467,44 @@ priv fn canonical_pattern(path: str) -> str {
     out
 }
 
-priv fn match_pattern(pattern: str, path: str) -> Option<(u64, Vec<PathEntry>)> {
+priv fn openapi_path(path: str) -> str {
+    let segs = split_segments(path)
+    if segs.is_empty() { return "/" }
+    let out: str = ""
+    for seg in segs {
+        out.push("/")
+        if seg.starts_with("{*") && seg.ends_with("}") && seg.len() > 3 {
+            let name = slice_range(seg, 2, seg.len() - 1)
+            out.push("{$name}")
+        } else if seg.starts_with(":") && seg.len() > 1 {
+            let name = slice_from(seg, 1)
+            out.push("{$name}")
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+priv fn compare_specificity(a: [u8], a_wild: bool, b: [u8], b_wild: bool) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] > b[i] { return .Greater }
+        if a[i] < b[i] { return .Less }
+    }
+    if a.len() != b.len() {
+        return if a.len() > b.len() { .Greater } else { .Less }
+    }
+    if !a_wild && b_wild { return .Greater }
+    if a_wild && !b_wild { return .Less }
+    .Equal
+}
+
+priv fn match_pattern(pattern: str, path: str) -> Option<(Vec<u8>, bool, Vec<PathEntry>)> {
     let pat_segs = split_segments(pattern)
     let path_segs = split_segments(path)
     let params: Vec<PathEntry> = []
-    let score: u64 = 0
+    let score: Vec<u8> = []
 
     let p_i: u64 = 0
     while p_i < pat_segs.len() {
@@ -449,8 +517,8 @@ priv fn match_pattern(pattern: str, path: str) -> Option<(u64, Vec<PathEntry>)> 
                 rest.push(decoded)
             }
             params.push(PathEntry { name, value: std.text.join(rest, "/") })
-            score = score * 10 + 1
-            return .Some((score, move params))
+            score.push(1u8)
+            return .Some((move score, true, move params))
         }
         if p_i >= path_segs.len() {
             return .None
@@ -461,15 +529,15 @@ priv fn match_pattern(pattern: str, path: str) -> Option<(u64, Vec<PathEntry>)> 
             let name = slice_range(pat, 1, pat.len() - 1)
             let decoded = (try percent_decode_component(seg)).ok() ?? seg.clone()
             params.push(PathEntry { name, value: decoded })
-            score = score * 10 + 2
+            score.push(2u8)
         } else if pat.starts_with(":") && pat.len() > 1 {
             if seg.is_empty() { return .None }
             let name = slice_from(pat, 1)
             let decoded = (try percent_decode_component(seg)).ok() ?? seg.clone()
             params.push(PathEntry { name, value: decoded })
-            score = score * 10 + 2
+            score.push(2u8)
         } else if pat == seg {
-            score = score * 10 + 3
+            score.push(3u8)
         } else {
             return .None
         }
@@ -479,7 +547,7 @@ priv fn match_pattern(pattern: str, path: str) -> Option<(u64, Vec<PathEntry>)> 
     if pat_segs.len() != path_segs.len() {
         return .None
     }
-    .Some((score, move params))
+    .Some((move score, false, move params))
 }
 
 priv fn method_in_list(list: [Method], want: Method) -> bool {

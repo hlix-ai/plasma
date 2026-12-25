@@ -9,6 +9,11 @@ pub struct ErrorConfig {
     pub include_internal_details: bool = false,
 }
 
+priv fn is_safe_error_header(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == "x-request-id" || low == "vary" || low.starts_with("access-control-") || low.starts_with("x-ratelimit-")
+}
+
 /// Normalizes 5xx responses to structured JSON error envelopes and optionally redacts internals.
 pub layer Handler.ErrorHandler(config: ErrorConfig): Handler needs { Handler } {
     fn handle(req: Request) -> Response {
@@ -16,7 +21,13 @@ pub layer Handler.ErrorHandler(config: ErrorConfig): Handler needs { Handler } {
         if resp.status >= 500u16 {
             let ct = resp.content_type() ?? ""
             if resp.status == 500u16 && !config.include_internal_details {
-                return HttpError.internal("internal server error").to_response()
+                let redacted = HttpError.internal("internal server error").to_response()
+                for h in resp.headers {
+                    if is_safe_error_header(h.name) {
+                        redacted = redacted.with_added_header(h.name, h.value)
+                    }
+                }
+                return redacted
             }
             if !ct.contains("json") || resp.body.trim().is_empty() {
                 let msg = if resp.body.trim().is_empty() {
@@ -24,7 +35,13 @@ pub layer Handler.ErrorHandler(config: ErrorConfig): Handler needs { Handler } {
                 } else {
                     resp.body.clone()
                 }
-                return HttpError.custom(resp.status, "internal_error", msg).to_response()
+                let normalized = HttpError.custom(resp.status, "internal_error", msg).to_response()
+                for h in resp.headers {
+                    if is_safe_error_header(h.name) {
+                        normalized = normalized.with_added_header(h.name, h.value)
+                    }
+                }
+                return normalized
             }
         }
         resp
@@ -61,7 +78,7 @@ priv fn apply_cors_headers(move resp: Response, config: CorsConfig, allow_origin
     if allow_origin != "*" {
         out = out.with_header("vary", "Origin")
     }
-    if config.allow_credentials {
+    if config.allow_credentials && allow_origin != "*" {
         out = out.with_header("access-control-allow-credentials", "true")
     }
     out
@@ -74,7 +91,13 @@ pub layer Handler.Cors(config: CorsConfig): Handler needs { Handler } {
         if req.method == .OPTIONS && req.header("access-control-request-method").is_some() {
             let allow_origin = match origin {
                 .Some(o) => match_cors_origin(config, o) ?? "",
-                .None => if !config.allow_origins.is_empty() && config.allow_origins[0] == "*" { "*" } else { "" },
+                .None => {
+                    if !config.allow_credentials && !config.allow_origins.is_empty() && config.allow_origins[0] == "*" {
+                        "*"
+                    } else {
+                        ""
+                    }
+                },
             }
             if allow_origin.is_empty() {
                 return HttpError.forbidden("origin not allowed").to_response()

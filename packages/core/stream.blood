@@ -23,14 +23,20 @@ pub fn SseEvent.encode(ev: SseEvent) -> str {
         }
     }
     if !ev.id.is_empty() {
-        out.push("id: ")
-        out.push(ev.id)
-        out.push("\n")
+        let safe_id = strip_crlf(ev.id)
+        if !safe_id.is_empty() {
+            out.push("id: ")
+            out.push(safe_id)
+            out.push("\n")
+        }
     }
     if !ev.event.is_empty() {
-        out.push("event: ")
-        out.push(ev.event)
-        out.push("\n")
+        let safe_event = strip_crlf(ev.event)
+        if !safe_event.is_empty() {
+            out.push("event: ")
+            out.push(safe_event)
+            out.push("\n")
+        }
     }
     if ev.retry_ms is .Some(ms) {
         out.push("retry: ")
@@ -38,7 +44,8 @@ pub fn SseEvent.encode(ev: SseEvent) -> str {
         out.push("\n")
     }
     if !ev.data.is_empty() || (ev.comment.is_empty() && ev.id.is_empty() && ev.event.is_empty() && ev.retry_ms.is_none()) {
-        let lines = ev.data.split("\n")
+        let normalized_data = normalize_sse_newlines(ev.data)
+        let lines = normalized_data.split("\n")
         for line in lines {
             out.push("data: ")
             out.push(line)
@@ -164,13 +171,9 @@ pub fn parse_sse_events(raw: str) -> Vec<SseEvent> {
     let retry_ms: Option<u64> = .None
     let saw_field = false
 
-    let lines = raw.split("\n")
-    for raw_line in lines {
-        let line = if raw_line.ends_with("\r") {
-            slice_range(raw_line, 0, raw_line.len() - 1)
-        } else {
-            raw_line.clone()
-        }
+    let normalized = normalize_sse_newlines(raw)
+    let lines = normalized.split("\n")
+    for line in lines {
         if line.is_empty() {
             if saw_field {
                 out.push(SseEvent { event, data, id, retry_ms, comment })
@@ -295,4 +298,35 @@ pub fn ChunkStream.finish(move s: ChunkStream) -> Response {
 
 priv fn strip_leading_space(s: str) -> str {
     if s.starts_with(" ") { slice_from(s, 1) } else { s.clone() }
+}
+
+priv fn strip_crlf(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '\r' && b != '\n' {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn normalize_sse_newlines(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1 < raw.len() && raw.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }

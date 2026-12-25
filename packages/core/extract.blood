@@ -136,8 +136,15 @@ pub fn Validator.one_of(mut v: Validator, move loc: Vec<str>, value: str, allowe
     v.add(move loc, "enum", "Value is not one of the allowed options")
 }
 
-/// Ensures `value` has basic `local@domain.tld` structure.
+/// Ensures `value` has basic `local@domain.tld` structure without control/whitespace chars.
 pub fn Validator.email_like(mut v: Validator, move loc: Vec<str>, value: str) {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            v.add(move loc, "value_error", "Invalid email address")
+            return
+        }
+    }
     let at_pos = try { value.find("@")? } catch { NotFound => {
         v.add(move loc, "value_error", "Invalid email address")
         return
@@ -147,13 +154,11 @@ pub fn Validator.email_like(mut v: Validator, move loc: Vec<str>, value: str) {
         return
     }
     let domain = slice_from(value, at_pos + 1)
-    let has_dot = try {
-        let dot = domain.find(".")?
-        dot > 0 && dot + 1 < domain.len()
-    } catch {
-        NotFound => false,
+    if domain.contains("@") || domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") {
+        v.add(move loc, "value_error", "Invalid email address")
+        return
     }
-    if !has_dot {
+    if !domain.contains(".") {
         v.add(move loc, "value_error", "Invalid email address")
     }
 }

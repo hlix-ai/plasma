@@ -11,25 +11,29 @@ pub enum ParseOutcome {
 
 /// Parses a single HTTP/1.1 request from `raw` with an enforced `max_bytes` body limit.
 pub fn parse_request(raw: [u8], max_bytes: u64) -> ParseOutcome {
-    let text = try { std.text.from_utf8_slice(raw)? } catch {
-        std.Malformed { .. } => return .Invalid { status: 400, message: "request is not valid UTF-8" },
-    }
-    let sep_pos = try { text.find("\r\n\r\n")? } catch {
-        NotFound => {
+    let sep_pos = match find_header_end(raw) {
+        .Some(pos) => pos,
+        .None => {
             if raw.len() > 65_536u64 {
                 return .Invalid { status: 431, message: "request header section too large" }
             }
             return .Incomplete
         },
     }
-    let head = slice_range(text, 0, sep_pos)
+    if sep_pos > 65_536u64 {
+        return .Invalid { status: 431, message: "request header section too large" }
+    }
+    let head_bytes: [u8] = raw[0..sep_pos]
+    let head = try { std.text.from_utf8_slice(head_bytes)? } catch {
+        std.Malformed { .. } => return .Invalid { status: 400, message: "request headers are not valid UTF-8" },
+    }
     let body_start = sep_pos + 4
     let lines = head.split("\r\n")
     if lines.is_empty() || lines[0].trim().is_empty() {
         return .Invalid { status: 400, message: "empty request line" }
     }
     let req_parts = lines[0].split(" ")
-    if req_parts.len() < 3 {
+    if req_parts.len() != 3 {
         return .Invalid { status: 400, message: "malformed HTTP/1.1 request line" }
     }
     let .Some(method) = plasma.Method.from_str(req_parts[0]) else {
@@ -45,7 +49,8 @@ pub fn parse_request(raw: [u8], max_bytes: u64) -> ParseOutcome {
     }
 
     let headers: Vec<plasma.Header> = []
-    let content_length: u64 = 0
+    let seen_content_length: Option<u64> = .None
+    let has_transfer_encoding = false
     for i in 1..lines.len() {
         let line = lines[i]
         if line.is_empty() { continue }
@@ -57,18 +62,31 @@ pub fn parse_request(raw: [u8], max_bytes: u64) -> ParseOutcome {
         if name.is_empty() {
             return .Invalid { status: 400, message: "empty header name" }
         }
-        if ascii_lower(name) == "content-length" {
+        let low = ascii_lower(name)
+        if low == "transfer-encoding" {
+            has_transfer_encoding = true
+        }
+        if low == "content-length" {
             let parsed_len = try { std.num.parse_u64(value)? } catch {
                 std.Malformed { .. } => return .Invalid { status: 400, message: "invalid Content-Length" },
                 std.Overflow { .. } => return .Invalid { status: 413, message: "Content-Length overflow" },
             }
+            if seen_content_length is .Some(prev) {
+                if prev != parsed_len {
+                    return .Invalid { status: 400, message: "conflicting Content-Length headers" }
+                }
+            }
             if parsed_len > max_bytes {
                 return .Invalid { status: 413, message: "request body exceeds max_request_bytes" }
             }
-            content_length = parsed_len
+            seen_content_length = .Some(parsed_len)
         }
         headers.push(plasma.Header { name, value })
     }
+    if has_transfer_encoding && seen_content_length.is_some() {
+        return .Invalid { status: 400, message: "cannot combine Transfer-Encoding and Content-Length" }
+    }
+    let content_length = seen_content_length ?? 0u64
 
     let avail = if raw.len() >= body_start { raw.len() - body_start } else { 0u64 }
     if avail < content_length {
@@ -94,21 +112,33 @@ pub fn encode_response(resp: plasma.Response) -> std.bytes.Bytes {
     out.push_str("HTTP/1.1 ")
     out.push_u64(resp.status.to_u64())
     out.push_byte(' ')
-    out.push_str(plasma.status_reason(resp.status))
+    out.push_str(sanitize_header(plasma.status_reason(resp.status)))
     out.push_str("\r\n")
 
     let has_content_length = false
     let has_transfer_encoding = false
     let has_connection = false
     for h in resp.headers {
-        let low = ascii_lower(h.name)
+        let safe_name = sanitize_header(h.name)
+        let safe_val = sanitize_header(h.value)
+        if safe_name.is_empty() { continue }
+        let low = ascii_lower(safe_name)
         if low == "content-length" { has_content_length = true }
         if low == "transfer-encoding" { has_transfer_encoding = true }
         if low == "connection" { has_connection = true }
-        out.push_str(h.name)
+        out.push_str(safe_name)
         out.push_str(": ")
-        out.push_str(h.value)
+        out.push_str(safe_val)
         out.push_str("\r\n")
+    }
+
+    let is_null_body = resp.status == 204u16 || resp.status == 304u16
+    if is_null_body {
+        if !has_connection {
+            out.push_str("connection: close\r\n")
+        }
+        out.push_str("\r\n")
+        return out
     }
 
     if resp.is_stream {
@@ -122,13 +152,13 @@ pub fn encode_response(resp: plasma.Response) -> std.bytes.Bytes {
         if !resp.chunks.is_empty() {
             for chunk in resp.chunks {
                 if chunk.is_empty() { continue }
-                out.push_hex(chunk.len(), 0, .Lower)
+                push_hex_minimal(mut out, chunk.len())
                 out.push_str("\r\n")
                 out.push_str(chunk)
                 out.push_str("\r\n")
             }
         } else if !resp.body.is_empty() {
-            out.push_hex(resp.body.len(), 0, .Lower)
+            push_hex_minimal(mut out, resp.body.len())
             out.push_str("\r\n")
             out.push_str(resp.body)
             out.push_str("\r\n")
@@ -147,6 +177,48 @@ pub fn encode_response(resp: plasma.Response) -> std.bytes.Bytes {
         out.push_str(resp.body)
     }
     out
+}
+
+priv fn find_header_end(raw: [u8]) -> Option<u64> {
+    if raw.len() < 4 { return .None }
+    let limit = raw.len() - 3
+    for i in 0..limit {
+        if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sanitize_header(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '\r' && b != '\n' {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_hex_minimal(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = value
+    while n > 0 {
+        let d = (n & 15u64).to_u8()
+        let ch = if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) }
+        digits.push(ch)
+        n = n >> 4
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
 }
 
 priv fn ascii_lower(s: str) -> str {

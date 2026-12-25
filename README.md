@@ -22,6 +22,8 @@
   [Packages](#workspace-packages) ·
   [Docs](https://plasma.hlix.ai/#docs) ·
   [Blood Stack](#part-of-the-hlix-open-source-blood-stack)
+  <br/>
+  ⭐ [Support us with a star on GitHub](https://github.com/hlix-ai/plasma)
 </p>
 
 </div>
@@ -141,6 +143,9 @@ Runs `blood check`, `blood lint` on every package and example, `blood test`, all
 ## License
 
 MIT — Copyright (c) 2026 hlix-ai. See [LICENSE](LICENSE).
+
+> [!TIP]
+> **Enjoying Plasma?** Support the project with a star on GitHub: [⭐ Star hlix-ai/plasma](https://github.com/hlix-ai/plasma). It helps other Blood developers discover it, and it genuinely helps us keep improving it.
 
 ## Part of the Hlix Open-Source Blood Stack
 

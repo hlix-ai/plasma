@@ -1,9 +1,31 @@
-<!-- hlix-site-header -->
-<p align="left">
-  <a href="https://plasma.hlix.ai"><img src="site/assets/plasma-logo.svg" alt="plasma" height="48" /></a>
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/assets/plasma-logo.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="site/assets/plasma-logo-light.svg" />
+  <img src="site/assets/plasma-logo-light.svg" alt="plasma" height="64" />
+</picture>
+
+<p><strong>A FastAPI-inspired, Blood-native web framework — compile-time DI, OpenAPI 3.1, async HTTP/1.1, and Cloudflare Workers Wasm.</strong></p>
+
+<p>
+  [![docs](https://img.shields.io/badge/docs-plasma.hlix.ai-E40017?style=flat-square)](https://plasma.hlix.ai)
+  [![Blood](https://img.shields.io/badge/Blood-0.0.23+-FF7A00?style=flat-square)](https://github.com/anomalyco/blood)
+  [![CI](https://img.shields.io/github/actions/workflow/status/hlix-ai/plasma/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/hlix-ai/plasma/actions/workflows/ci.yml)
+  [![blood--scanner](https://img.shields.io/badge/blood--scanner-86%2F100%20B-FFCC00?style=flat-square)](https://plasma.hlix.ai)
+  [![license](https://img.shields.io/badge/license-MIT-0B0B0C?style=flat-square)](LICENSE)
 </p>
 
-[![Website](https://img.shields.io/badge/docs-plasma.hlix.ai-E40017?style=flat-square)](https://plasma.hlix.ai) [![Built by hlix.ai](https://img.shields.io/badge/by-hlix.ai-0B0B0C?style=flat-square)](https://hlix.ai)
+<p>
+  [Quickstart](#quickstart) ·
+  [Features](#features) ·
+  [Packages](#workspace-packages) ·
+  [Docs](https://plasma.hlix.ai/#docs) ·
+  [Blood Stack](#part-of-the-hlix-open-source-blood-stack)
+</p>
+
+</div>
+
 # Plasma
 
 A FastAPI-inspired, **Blood-native** web framework for Blood 0.0.23+ — zero external dependencies, zero hidden global state, compile-time ownership, typed effects, automatic OpenAPI 3.1, and edge/Wasm compatibility.
@@ -119,3 +141,13 @@ Runs `blood check`, `blood lint` on every package and example, `blood test`, all
 ## License
 
 MIT — Copyright (c) 2026 hlix-ai. See [LICENSE](LICENSE).
+
+## Part of the Hlix Open-Source Blood Stack
+
+| Project | What it does | Docs | Source |
+| --- | --- | --- | --- |
+| **plasma** | Blood-native web framework with compile-time DI, OpenAPI 3.1, async HTTP/1.1 keep-alive, and Cloudflare Workers Wasm | [plasma.hlix.ai](https://plasma.hlix.ai) | [hlix-ai/plasma](https://github.com/hlix-ai/plasma) |
+| **bloody-agents** | Durable serverless agent runtime with append-only replay logs, human approvals, and explicit capabilities | [agents.hlix.ai](https://agents.hlix.ai) | [hlix-ai/bloody-agents](https://github.com/hlix-ai/bloody-agents) |
+| **bloody-checks** | Incremental content-hashed verification runner and native Blood policy scanner | [checks.hlix.ai](https://checks.hlix.ai) | [hlix-ai/bloody-checks](https://github.com/hlix-ai/bloody-checks) |
+
+Built in Blood by [hlix.ai](https://hlix.ai).

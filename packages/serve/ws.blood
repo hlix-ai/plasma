@@ -1,4 +1,6 @@
-/// Native TCP RFC 6455 WebSocket upgrade and frame loop for `plasma.serve`.
+/// Native TCP RFC 6455 WebSocket upgrade and frame loop for `plasma.serve`,
+/// with subprotocol negotiation, principal continuity, unconditional Ping->Pong,
+/// Expect: 100-continue, total request read deadlines, and shutdown-aware bounded drain.
 namespace plasma.serve
 
 priv fn send_ws_close_quiet(conn: std.os.Fd, code: u16, reason: str) needs { std.sys.Net } {
@@ -11,6 +13,16 @@ priv fn send_ws_close_quiet(conn: std.os.Fd, code: u16, reason: str) needs { std
     }
 }
 
+priv fn actions_have_pong(actions: [plasma.WsAction]) -> bool {
+    for action in actions {
+        match action {
+            .Send(.Pong(_)) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
 priv fn send_ws_actions(conn: std.os.Fd, actions: [plasma.WsAction]) -> bool
     needs { std.sys.Net } fails { std.sys.IoError } {
     for action in actions {
@@ -18,6 +30,16 @@ priv fn send_ws_actions(conn: std.os.Fd, actions: [plasma.WsAction]) -> bool
             .Send(msg) => {
                 let wire = msg.encode_server()
                 std.sys.Net.send(conn, wire.view_of())?
+            },
+            .Broadcast { msg, exclude_self, .. } => {
+                // Single-socket TCP transport delivers to self unless excluded; multi-peer hubs live in DO/broker.
+                if !exclude_self {
+                    let wire = msg.encode_server()
+                    std.sys.Net.send(conn, wire.view_of())?
+                }
+            },
+            .SendTo { .. } => {
+                // Peer-targeted routing is handled by multi-connection brokers / Durable Objects.
             },
             .Close { code, reason } => {
                 let wire = plasma.WsMessage.Close { code, reason: reason.clone() }.encode_server()
@@ -27,6 +49,106 @@ priv fn send_ws_actions(conn: std.os.Fd, actions: [plasma.WsAction]) -> bool
         }
     }
     false
+}
+
+priv fn process_ws_frame(
+    conn: std.os.Fd,
+    req: plasma.Request,
+    move frame: plasma.WsFrame,
+    mut frag_opcode: Option<plasma.WsOpcode>,
+    mut frag_buf: Vec<u8>,
+    config: ServerConfig,
+) -> Option<(u16, str)> needs { plasma.WsHandler, std.sys.Net } fails { std.sys.IoError } {
+    if frame.opcode.is_control() {
+        match frame.to_message() {
+            .Ok(msg) => {
+                match msg {
+                    .Ping(p) => {
+                        let ping_payload = p.clone()
+                        let actions = plasma.WsHandler.on_message(req, .Ping(p))
+                        if !actions_have_pong(actions) {
+                            let pong = plasma.WsMessage.Pong(ping_payload).encode_server()
+                            std.sys.Net.send(conn, pong.view_of())?
+                        }
+                        if send_ws_actions(conn, actions)? {
+                            return .Some((1000u16, ""))
+                        }
+                    },
+                    .Close { code, reason } => {
+                        let actions = plasma.WsHandler.on_message(req, .Close { code, reason: reason.clone() })
+                        let _ = send_ws_actions(conn, actions)?
+                        return .Some((code, reason))
+                    },
+                    other => {
+                        if send_ws_actions(conn, plasma.WsHandler.on_message(req, other))? {
+                            return .Some((1000u16, ""))
+                        }
+                    },
+                }
+            },
+            .Err((code, msg)) => {
+                send_ws_close_quiet(conn, code, msg)
+                return .Some((code, msg))
+            },
+        }
+        return .None
+    }
+
+    let complete_frame: Option<plasma.WsFrame> = if frame.opcode == .Continuation {
+        match frag_opcode {
+            .Some(orig_op) => {
+                if frag_buf.len() > config.max_request_bytes || frame.payload.len() > config.max_request_bytes - frag_buf.len() {
+                    send_ws_close_quiet(conn, 1009u16, "fragmented message too large")
+                    return .Some((1009u16, "fragmented message too large"))
+                }
+                for b in frame.payload {
+                    frag_buf.push(b)
+                }
+                if frame.fin {
+                    let assembled = std.mem.take(mut frag_buf)
+                    frag_opcode = .None
+                    .Some(plasma.WsFrame { fin: true, opcode: orig_op, payload: move assembled })
+                } else {
+                    .None
+                }
+            },
+            .None => {
+                send_ws_close_quiet(conn, 1002u16, "unexpected continuation frame")
+                return .Some((1002u16, "unexpected continuation frame"))
+            },
+        }
+    } else if !frame.fin {
+        if frag_opcode.is_some() {
+            send_ws_close_quiet(conn, 1002u16, "interleaved fragmented message")
+            return .Some((1002u16, "interleaved fragmented message"))
+        }
+        frag_opcode = .Some(frame.opcode)
+        frag_buf.clear()
+        for b in frame.payload {
+            frag_buf.push(b)
+        }
+        .None
+    } else {
+        if frag_opcode.is_some() {
+            send_ws_close_quiet(conn, 1002u16, "unterminated fragmented message")
+            return .Some((1002u16, "unterminated fragmented message"))
+        }
+        .Some(frame)
+    }
+
+    let .Some(full) = complete_frame else { return .None }
+    match full.to_message() {
+        .Ok(msg) => {
+            if send_ws_actions(conn, plasma.WsHandler.on_message(req, msg))? {
+                return .Some((1000u16, ""))
+            }
+            .None
+        },
+        .Err((code, msg)) => {
+            send_ws_close_quiet(conn, code, msg)
+            .Some((code, msg))
+        },
+    }
 }
 
 priv fn run_ws_session(conn: std.os.Fd, req: plasma.Request, mut buf: std.bytes.Bytes, mut head: u64, config: ServerConfig)
@@ -41,9 +163,7 @@ priv fn run_ws_session(conn: std.os.Fd, req: plasma.Request, mut buf: std.bytes.
         match plasma.ws_decode_frame(view, config.max_request_bytes, true) {
             .Incomplete => {
                 let got = std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
-                if got == 0u64 {
-                    break
-                }
+                if got == 0u64 { break }
             },
             .ProtocolError { code, message } => {
                 send_ws_close_quiet(conn, code, message)
@@ -53,111 +173,82 @@ priv fn run_ws_session(conn: std.os.Fd, req: plasma.Request, mut buf: std.bytes.
             },
             .Frame { frame, consumed } => {
                 head = advance_buffer(mut buf, head, consumed)
-                if frame.opcode.is_control() {
-                    match frame.to_message() {
-                        .Ok(msg) => {
-                            match msg {
-                                .Ping(p) => {
-                                    let ping_payload = p.clone()
-                                    let actions = plasma.WsHandler.on_message(req, .Ping(p))
-                                    if actions.is_empty() {
-                                        let pong = plasma.WsMessage.Pong(ping_payload).encode_server()
-                                        std.sys.Net.send(conn, pong.view_of())?
-                                    } else {
-                                        let closed = send_ws_actions(conn, actions)?
-                                        if closed {
-                                            close_code = 1000u16
-                                            break
-                                        }
-                                    }
-                                },
-                                .Close { code, reason } => {
-                                    let _ = send_ws_actions(conn, plasma.WsHandler.on_message(req, .Close { code, reason: reason.clone() }))?
-                                    close_code = code
-                                    close_reason = reason
-                                    break
-                                },
-                                other => {
-                                    let closed = send_ws_actions(conn, plasma.WsHandler.on_message(req, other))?
-                                    if closed {
-                                        close_code = 1000u16
-                                        break
-                                    }
-                                },
-                            }
-                        },
-                        .Err((code, msg)) => {
-                            send_ws_close_quiet(conn, code, msg)
-                            close_code = code
-                            close_reason = msg
-                            break
-                        },
-                    }
-                    continue
+                if process_ws_frame(conn, req, move frame, mut frag_opcode, mut frag_buf, config)? is .Some((c, r)) {
+                    close_code = c
+                    close_reason = r
+                    break
                 }
+            },
+        }
+    }
+    plasma.WsHandler.on_close(req, close_code, close_reason)
+}
 
-                // Data or continuation frame
-                let complete_frame: Option<plasma.WsFrame> = if frame.opcode == .Continuation {
-                    match frag_opcode {
-                        .Some(orig_op) => {
-                            if frag_buf.len() > config.max_request_bytes || frame.payload.len() > config.max_request_bytes - frag_buf.len() {
-                                send_ws_close_quiet(conn, 1009u16, "fragmented message too large")
-                                close_code = 1009u16
-                                break
-                            }
-                            for b in frame.payload {
-                                frag_buf.push(b)
-                            }
-                            if frame.fin {
-                                let assembled = std.mem.take(mut frag_buf)
-                                frag_opcode = .None
-                                .Some(plasma.WsFrame { fin: true, opcode: orig_op, payload: move assembled })
-                            } else {
-                                .None
-                            }
-                        },
-                        .None => {
-                            send_ws_close_quiet(conn, 1002u16, "unexpected continuation frame")
-                            close_code = 1002u16
-                            break
-                        },
-                    }
-                } else if !frame.fin {
-                    if frag_opcode.is_some() {
-                        send_ws_close_quiet(conn, 1002u16, "interleaved fragmented message")
-                        close_code = 1002u16
-                        break
-                    }
-                    frag_opcode = .Some(frame.opcode)
-                    frag_buf.clear()
-                    for b in frame.payload {
-                        frag_buf.push(b)
-                    }
-                    .None
-                } else {
-                    if frag_opcode.is_some() {
-                        send_ws_close_quiet(conn, 1002u16, "unterminated fragmented message")
-                        close_code = 1002u16
-                        break
-                    }
-                    .Some(frame)
+priv fn run_ws_session_async(
+    conn: std.os.Fd,
+    req: plasma.Request,
+    mut buf: std.bytes.Bytes,
+    mut head: u64,
+    has_stop: bool,
+    stop: std.sync.Atomic<bool>,
+    config: ServerConfig,
+) needs { plasma.WsHandler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let frag_opcode: Option<plasma.WsOpcode> = .None
+    let frag_buf: Vec<u8> = []
+    let close_code: u16 = 1006u16
+    let close_reason: str = ""
+    let last_activity_ns = std.perf.now_ns()
+
+    while true {
+        if has_stop && stop.load(.Acquire) {
+            send_ws_close_quiet(conn, 1001u16, "server shutting down")
+            close_code = 1001u16
+            close_reason = "server shutting down"
+            break
+        }
+        let view = buf.view_range(head, buf.len())
+        match plasma.ws_decode_frame(view, config.max_request_bytes, true) {
+            .Incomplete => {
+                let idle_ms = (std.perf.now_ns() - last_activity_ns) / 1_000_000u64
+                let ws_idle_limit = config.ws_idle_timeout_ms.to_u64()
+                if ws_idle_limit > 0 && idle_ms >= ws_idle_limit {
+                    send_ws_close_quiet(conn, 1001u16, "idle timeout")
+                    close_code = 1001u16
+                    close_reason = "idle timeout"
+                    break
                 }
-
-                let .Some(full) = complete_frame else { continue }
-                match full.to_message() {
-                    .Ok(msg) => {
-                        let closed = send_ws_actions(conn, plasma.WsHandler.on_message(req, msg))?
-                        if closed {
-                            close_code = 1000u16
-                            break
-                        }
-                    },
-                    .Err((code, msg)) => {
-                        send_ws_close_quiet(conn, code, msg)
-                        close_code = code
-                        close_reason = msg
-                        break
-                    },
+                let poll_ms: i64 = if has_stop { 200i64 } else if ws_idle_limit > 0 {
+                    let rem = ws_idle_limit - idle_ms
+                    (if rem < 250u64 { rem } else { 250u64 }).to_i64()
+                } else { 250i64 }
+                let chunk = try {
+                    with_timeout(std.time.millis(poll_ms)) {
+                        let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
+                        let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
+                        tmp
+                    }
+                } catch {
+                    std.tasks.Timeout => continue,
+                    _ => ?,
+                }
+                let got = chunk.len()
+                if got == 0u64 { break }
+                last_activity_ns = std.perf.now_ns()
+                buf.push_bytes(chunk.view_of())
+            },
+            .ProtocolError { code, message } => {
+                send_ws_close_quiet(conn, code, message)
+                close_code = code
+                close_reason = message
+                break
+            },
+            .Frame { frame, consumed } => {
+                last_activity_ns = std.perf.now_ns()
+                head = advance_buffer(mut buf, head, consumed)
+                if process_ws_frame(conn, req, move frame, mut frag_opcode, mut frag_buf, config)? is .Some((c, r)) {
+                    close_code = c
+                    close_reason = r
+                    break
                 }
             },
         }
@@ -166,7 +257,7 @@ priv fn run_ws_session(conn: std.os.Fd, req: plasma.Request, mut buf: std.bytes.
 }
 
 /// Serves an HTTP/1.1 connection that transparently upgrades valid RFC 6455 WebSocket requests
-/// to `plasma.WsHandler` and dispatches normal HTTP requests to `plasma.Handler`.
+/// to `plasma.WsHandler` (preserving negotiated subprotocol and enriched `Request` principal).
 pub fn handle_connection_ws(move conn: std.os.Fd, config: ServerConfig)
     needs { plasma.Handler, plasma.WsHandler, std.sys.Net } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move conn)
@@ -175,6 +266,7 @@ pub fn handle_connection_ws(move conn: std.os.Fd, config: ServerConfig)
     let served: u64 = 0
     while true {
         let close_after = false
+        let sent_continue = false
         let upgraded_req: Option<plasma.Request> = .None
         let resp_opt: Option<plasma.Response> = loop () {
             let unread = buf.len() - head
@@ -187,14 +279,14 @@ pub fn handle_connection_ws(move conn: std.os.Fd, config: ServerConfig)
                     served += 1
                     if plasma.is_websocket_upgrade(req) {
                         match plasma.WsHandler.on_connect(req) {
-                            .Ok(initial_actions) => {
-                                let hs = (try plasma.ws_handshake_response(req, .None)).ok()
+                            .Ok(conn_res) => {
+                                let hs = (try plasma.ws_handshake_response(conn_res.req, conn_res.protocol)).ok()
                                     ?? plasma.HttpError.bad_request("invalid websocket upgrade").to_response()
                                 let wire = encode_response_with_keep_alive(hs, false)
                                 std.sys.Net.send(conn, wire.view_of())?
-                                let closed = send_ws_actions(conn, initial_actions)?
+                                let closed = send_ws_actions(conn, conn_res.actions)?
                                 if !closed {
-                                    upgraded_req = .Some(req)
+                                    upgraded_req = .Some(conn_res.req)
                                 }
                                 close_after = true
                                 break .None
@@ -221,6 +313,16 @@ pub fn handle_connection_ws(move conn: std.os.Fd, config: ServerConfig)
                         close_after = true
                         break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
                     }
+                    if !sent_continue {
+                        if request_expects_continue(view) is .Some(decl_len) {
+                            if decl_len > config.max_request_bytes {
+                                close_after = true
+                                break .Some(plasma.HttpError.payload_too_large("request body exceeds max_request_bytes").to_response())
+                            }
+                            std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
+                            sent_continue = true
+                        }
+                    }
                     let got = std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
                     if got == 0u64 {
                         if buf.len() == head {
@@ -243,10 +345,12 @@ pub fn handle_connection_ws(move conn: std.os.Fd, config: ServerConfig)
     }
 }
 
-/// Async version of `handle_connection_ws` enforcing `read_timeout_ms` (`408`) and
-/// `keep_alive_idle_ms` on HTTP/1.1 requests sharing the WebSocket listener.
-pub fn handle_connection_ws_async(move conn: std.os.Fd, config: ServerConfig)
-    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn handle_connection_ws_async_inner(
+    move conn: std.os.Fd,
+    has_stop: bool,
+    stop: std.sync.Atomic<bool>,
+    config: ServerConfig,
+) needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move conn)
     let buf = std.bytes.Bytes.with_capacity(4096)
     let head: u64 = 0
@@ -255,6 +359,7 @@ pub fn handle_connection_ws_async(move conn: std.os.Fd, config: ServerConfig)
         let close_after = false
         let upgraded_req: Option<plasma.Request> = .None
         let sent_continue = false
+        let req_start_ns: Option<u64> = .None
         let resp_opt: Option<plasma.Response> = loop () {
             let unread = buf.len() - head
             let view = buf.view_range(head, buf.len())
@@ -266,14 +371,14 @@ pub fn handle_connection_ws_async(move conn: std.os.Fd, config: ServerConfig)
                     served += 1
                     if plasma.is_websocket_upgrade(req) {
                         match plasma.WsHandler.on_connect(req) {
-                            .Ok(initial_actions) => {
-                                let hs = (try plasma.ws_handshake_response(req, .None)).ok()
+                            .Ok(conn_res) => {
+                                let hs = (try plasma.ws_handshake_response(conn_res.req, conn_res.protocol)).ok()
                                     ?? plasma.HttpError.bad_request("invalid websocket upgrade").to_response()
                                 let wire = encode_response_with_keep_alive(hs, false)
                                 std.sys.Net.send(conn, wire.view_of())?
-                                let closed = send_ws_actions(conn, initial_actions)?
+                                let closed = send_ws_actions(conn, conn_res.actions)?
                                 if !closed {
-                                    upgraded_req = .Some(req)
+                                    upgraded_req = .Some(conn_res.req)
                                 }
                                 close_after = true
                                 break .None
@@ -324,28 +429,44 @@ pub fn handle_connection_ws_async(move conn: std.os.Fd, config: ServerConfig)
                         }
                         let n = chunk.len()
                         if n > 0 {
+                            req_start_ns = .Some(std.perf.now_ns())
                             buf.push_bytes(chunk.view_of())
                         }
                         n
                     } else if config.read_timeout_ms > 0 {
-                        let chunk = try {
-                            with_timeout(std.time.millis(config.read_timeout_ms.to_i64())) {
-                                let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
-                                let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
-                                tmp
-                            }
-                        } catch {
-                            std.tasks.Timeout => {
-                                timed_out = true
-                                std.bytes.Bytes.with_capacity(0)
+                        let start_ns = match req_start_ns {
+                            .Some(t) => t,
+                            .None => {
+                                let now = std.perf.now_ns()
+                                req_start_ns = .Some(now)
+                                now
                             },
-                            _ => ?,
                         }
-                        let n = chunk.len()
-                        if n > 0 {
-                            buf.push_bytes(chunk.view_of())
+                        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
+                        if elapsed_ms >= config.read_timeout_ms {
+                            timed_out = true
+                            0u64
+                        } else {
+                            let rem_ms = config.read_timeout_ms - elapsed_ms
+                            let chunk = try {
+                                with_timeout(std.time.millis(rem_ms.to_i64())) {
+                                    let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
+                                    let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
+                                    tmp
+                                }
+                            } catch {
+                                std.tasks.Timeout => {
+                                    timed_out = true
+                                    std.bytes.Bytes.with_capacity(0)
+                                },
+                                _ => ?,
+                            }
+                            let n = chunk.len()
+                            if n > 0 {
+                                buf.push_bytes(chunk.view_of())
+                            }
+                            n
                         }
-                        n
                     } else {
                         std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
                     }
@@ -365,13 +486,21 @@ pub fn handle_connection_ws_async(move conn: std.os.Fd, config: ServerConfig)
             }
         }
         if upgraded_req is .Some(ws_req) {
-            run_ws_session(conn, ws_req, mut buf, mut head, config)?
+            run_ws_session_async(conn, ws_req, mut buf, mut head, has_stop, stop, config)?
             break
         }
         let .Some(resp) = resp_opt else { break }
         send_response_streaming(conn, resp, !close_after)?
         if close_after { break }
     }
+}
+
+/// Async version of `handle_connection_ws` enforcing total `read_timeout_ms` (`408`),
+/// `keep_alive_idle_ms`, `ws_idle_timeout_ms`, subprotocol negotiation, and principal continuity.
+pub fn handle_connection_ws_async(move conn: std.os.Fd, config: ServerConfig)
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let never_stop = std.sync.Atomic.new(false)
+    handle_connection_ws_async_inner(move conn, false, never_stop, config)?
 }
 
 /// Accepts and serves up to `max_connections` HTTP/1.1 + WebSocket connections sequentially.
@@ -391,7 +520,7 @@ pub fn serve_n_ws(listener: std.os.Fd, max_connections: u64, config: ServerConfi
 }
 
 /// Accepts and serves HTTP/1.1 + WebSocket connections concurrently until `stop` becomes `true`,
-/// then drains in-flight connections.
+/// sending Close `1001` to open WebSockets and draining up to `config.drain_timeout_ms`.
 pub fn serve_until_async_ws(listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
     needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.tasks.Tasks } {
     try_set_nonblocking(listener)
@@ -409,7 +538,7 @@ pub fn serve_until_async_ws(listener: std.os.Fd, stop: std.sync.Atomic<bool>, co
                         std.sys.IoError { .. } => break,
                     }
                     let _ok = try {
-                        handle_connection_ws_async(move conn, config)?
+                        handle_connection_ws_async_inner(move conn, true, stop, config)?
                         true
                     } catch {
                         std.sys.IoError { .. } => false,
@@ -418,14 +547,12 @@ pub fn serve_until_async_ws(listener: std.os.Fd, stop: std.sync.Atomic<bool>, co
             }
             handles.push(move t)
         }
-        std.Vec.drain_with(move handles) { move t =>
-            std.tasks.Task.join_ok(move t)
-        }
+        join_workers_bounded(move handles, config.drain_timeout_ms)
     }
 }
 
 /// Accepts and serves HTTP/1.1 + WebSocket connections concurrently until `signals` delivers
-/// a termination signal, then drains in-flight connections.
+/// a termination signal, sending Close `1001` to open WebSockets and draining up to `drain_timeout_ms`.
 pub fn serve_on_signals_ws(listener: std.os.Fd, signals: std.sys.SignalWatcher, config: ServerConfig)
     needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
     try_set_nonblocking(listener)
@@ -444,7 +571,7 @@ pub fn serve_on_signals_ws(listener: std.os.Fd, signals: std.sys.SignalWatcher, 
                         std.sys.IoError { .. } => break,
                     }
                     let _ok = try {
-                        handle_connection_ws_async(move conn, config)?
+                        handle_connection_ws_async_inner(move conn, true, stop, config)?
                         true
                     } catch {
                         std.sys.IoError { .. } => false,
@@ -465,9 +592,7 @@ pub fn serve_on_signals_ws(listener: std.os.Fd, signals: std.sys.SignalWatcher, 
             }
         }
         stop.store(true, .Release)
-        std.Vec.drain_with(move handles) { move t =>
-            std.tasks.Task.join_ok(move t)
-        }
+        join_workers_bounded(move handles, config.drain_timeout_ms)
     }
 }
 

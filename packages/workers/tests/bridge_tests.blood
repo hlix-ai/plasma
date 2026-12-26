@@ -87,12 +87,12 @@ test "edge bridge HostKv.Memory supports get, put, and delete offline" {
     let entries: Map<str, str> = Map.new()
     entries.insert("greeting", "hello-edge")
     provide { HostKv.Memory(entries) } {
-        assert HostKv.get("greeting") == .Some("hello-edge")
-        assert HostKv.get("missing").is_none()
-        HostKv.put("new", "val")
-        assert HostKv.get("new") == .Some("val")
-        HostKv.delete("greeting")
-        assert HostKv.get("greeting").is_none()
+        assert HostKv.get("greeting") == .Ok(.Some("hello-edge"))
+        assert HostKv.get("missing") == .Ok(.None)
+        assert HostKv.put("new", "val") is .Ok(())
+        assert HostKv.get("new") == .Ok(.Some("val"))
+        assert HostKv.delete("greeting") is .Ok(())
+        assert HostKv.get("greeting") == .Ok(.None)
     }
 }
 

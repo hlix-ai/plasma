@@ -43,7 +43,7 @@ test "static serves html, binary png, index.html, HEAD, ETag 304, Range 206/416,
         let not_mod = plasma.TestClient.get("/assets/hello.txt").header("if-none-match", etag).send()
         assert not_mod.status() == 304u16
         assert not_mod.bytes().is_empty()
-        assert not_mod.header("etag") == .Some(etag)
+        assert not_mod.header("etag") == .Some(etag.clone())
 
         // Range 206 + 416
         let partial = plasma.TestClient.get("/assets/hello.txt").header("range", "bytes=2-5").send()
@@ -59,6 +59,27 @@ test "static serves html, binary png, index.html, HEAD, ETag 304, Range 206/416,
         let bad_range = plasma.TestClient.get("/assets/hello.txt").header("range", "bytes=50-60").send()
         assert bad_range.status() == 416u16
         assert bad_range.header("content-range") == .Some("bytes */10")
+
+        // HEAD ignores Range and returns 200 with full Content-Length and empty body
+        let head_range = plasma.TestClient.head("/assets/hello.txt").header("range", "bytes=2-5").send()
+        assert head_range.status() == 200u16
+        assert head_range.header("content-length") == .Some("10")
+        assert head_range.bytes().is_empty()
+
+        // If-Range: strong ETag match returns 206; weak or mismatch returns full 200
+        let ir_match = plasma.TestClient.get("/assets/hello.txt")
+            .header("range", "bytes=0-3")
+            .header("if-range", etag)
+            .send()
+        assert ir_match.status() == 206u16
+        assert std.text.from_utf8_lossy(ir_match.bytes()) == "0123"
+
+        let ir_weak = plasma.TestClient.get("/assets/hello.txt")
+            .header("range", "bytes=0-3")
+            .header("if-range", "W/$etag")
+            .send()
+        assert ir_weak.status() == 200u16
+        assert std.text.from_utf8_lossy(ir_weak.bytes()) == "0123456789"
 
         // HEAD returns headers with empty body
         let head = plasma.TestClient.head("/assets/hello.txt").send()

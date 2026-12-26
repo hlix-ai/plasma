@@ -580,7 +580,8 @@ pub fn Header.api_key(ctx: Context, header_name: str) -> Option<str> {
     .Some(trimmed)
 }
 
-/// Returns true if the `Accept` header accepts `media_type` (or is absent / `*/*`).
+/// Returns true if the `Accept` header accepts `media_type` per RFC 9110 §12.5.1 specificity
+/// (`type/subtype` > `type/*` > `*/*`; explicit `q=0` exclusion overrides wildcards).
 pub fn Header.accepts(ctx: Context, media_type: str) -> bool {
     let .Some(accept) = ctx.req.header("accept") else { return true }
     let want = ascii_lower(media_type.trim())
@@ -588,10 +589,22 @@ pub fn Header.accepts(ctx: Context, media_type: str) -> bool {
         .Some(pos) => slice_range(want, 0, pos),
         .None => want.clone(),
     }
+    let best_prio: u8 = 0u8
+    let best_allowed = false
     for part in accept.split(",") {
         let segs = part.trim().split(";")
         if segs.is_empty() { continue }
         let range = ascii_lower(segs[0].trim())
+        let prio: u8 = if range == want {
+            3u8
+        } else if range == "$want_type/*" {
+            2u8
+        } else if range == "*/*" {
+            1u8
+        } else {
+            0u8
+        }
+        if prio == 0u8 { continue }
         let allowed = true
         for i in 1..segs.len() {
             let p = ascii_lower(segs[i].trim())
@@ -602,12 +615,12 @@ pub fn Header.accepts(ctx: Context, media_type: str) -> bool {
                 }
             }
         }
-        if !allowed { continue }
-        if range == "*/*" || range == want || range == "$want_type/*" {
-            return true
+        if prio > best_prio || (prio == best_prio && allowed) {
+            best_prio = prio
+            best_allowed = allowed
         }
     }
-    false
+    best_prio > 0u8 && best_allowed
 }
 
 /// Extracts an optional cookie value by name.

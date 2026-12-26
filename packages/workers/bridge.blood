@@ -1,4 +1,4 @@
-/// Pure JSON/Base64 request, response, KV, and Hibernating WebSocket bridge
+/// Pure JSON/Base64 request, response, KV, Fetch, and Hibernating WebSocket bridge
 /// for serverless and Cloudflare Workers edge hosts (`caps: []`).
 namespace plasma.workers
 
@@ -32,23 +32,37 @@ pub struct RequestEnvelope {
 pub shareable service EdgeSink {
     fn emit_response(payload: str)
     fn emit_chunk(chunk: str)
+    fn emit_chunk_bytes(data: [u8])
 }
 
 /// Read side of `EdgeSink.Memory` for offline assertions.
 pub shareable service EdgeSink.Read {
     fn response_payload() -> Option<str>
     fn emitted_chunks() -> Vec<str>
+    fn emitted_chunk_bytes() -> Vec<Vec<u8>>
+    fn emitted_ordered() -> Vec<plasma.StreamChunk>
 }
 
-/// In-memory `EdgeSink` capturing envelopes and streamed chunks for tests.
+/// In-memory `EdgeSink` capturing envelopes and ordered text/binary chunks for tests.
 pub layer EdgeSink.Memory: EdgeSink, EdgeSink.Read {
     let saved_resp: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(.None)
     let saved_chunks: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let saved_bytes: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new([])
+    let saved_ordered: std.sync.Mutex<Vec<plasma.StreamChunk>> = std.sync.Mutex.new([])
     fn emit_response(payload: str) {
         saved_resp.with { mut slot => slot = .Some(payload.clone()) }
     }
     fn emit_chunk(chunk: str) {
         saved_chunks.with { mut list => list.push(chunk.clone()) }
+        saved_ordered.with { mut list => list.push(.Text(chunk.clone())) }
+    }
+    fn emit_chunk_bytes(data: [u8]) {
+        let copied: Vec<u8> = []
+        for b in data {
+            copied.push(b)
+        }
+        saved_bytes.with { mut list => list.push(copied.clone()) }
+        saved_ordered.with { mut list => list.push(.Bytes(move copied)) }
     }
     fn response_payload() -> Option<str> {
         saved_resp.with { slot => slot.clone() }
@@ -56,13 +70,20 @@ pub layer EdgeSink.Memory: EdgeSink, EdgeSink.Read {
     fn emitted_chunks() -> Vec<str> {
         saved_chunks.with { list => list.clone() }
     }
+    fn emitted_chunk_bytes() -> Vec<Vec<u8>> {
+        saved_bytes.with { list => list.clone() }
+    }
+    fn emitted_ordered() -> Vec<plasma.StreamChunk> {
+        saved_ordered.with { list => list.clone() }
+    }
 }
 
 /// Optional async host KV service (implemented via JSPI in Workers or `HostKv.Memory` in tests).
+/// Returns explicit `Result` errors when the KV binding is missing, unavailable, or fails.
 pub shareable service HostKv {
-    fn get(key: str) -> Option<str>
-    fn put(key: str, value: str)
-    fn delete(key: str)
+    fn get(key: str) -> Result<Option<str>, str>
+    fn put(key: str, value: str) -> Result<(), str>
+    fn delete(key: str) -> Result<(), str>
 }
 
 priv fn new_kv_mutex(entries: Map<str, str>) -> std.sync.Mutex<Map<str, str>> {
@@ -72,18 +93,20 @@ priv fn new_kv_mutex(entries: Map<str, str>) -> std.sync.Mutex<Map<str, str>> {
 /// In-memory `HostKv` layer supporting `get`, `put`, and `delete` for offline tests.
 pub layer HostKv.Memory(entries: Map<str, str>): HostKv {
     let store: std.sync.Mutex<Map<str, str>> = new_kv_mutex(entries)
-    fn get(key: str) -> Option<str> {
-        store.with { m => m.get_cloned(key) }
+    fn get(key: str) -> Result<Option<str>, str> {
+        .Ok(store.with { m => m.get_cloned(key) })
     }
-    fn put(key: str, value: str) {
+    fn put(key: str, value: str) -> Result<(), str> {
         let k = key.clone()
         let v = value.clone()
         store.with { mut m => m.insert(k, v) }
+        .Ok(())
     }
-    fn delete(key: str) {
+    fn delete(key: str) -> Result<(), str> {
         store.with { mut m =>
             let _ = m.remove(key)
         }
+        .Ok(())
     }
 }
 
@@ -146,8 +169,8 @@ priv fn envelope_to_request(move env: RequestEnvelope) -> Result<plasma.Request,
     })
 }
 
-/// Decodes a JSON `RequestEnvelope` (or plain `plasma.Request`), invokes `plasma.Handler.handle`,
-/// emits the response envelope (with `body_base64` for binary responses or chunks for SSE/streams)
+/// Decodes a JSON `RequestEnvelope`, invokes `plasma.Handler.handle`, emits the response envelope
+/// (with `body_base64` for binary responses or byte-exact ordered chunks via `emit_chunk`/`emit_chunk_bytes`)
 /// through `EdgeSink`, and returns the HTTP status code.
 pub fn handle_json_request(req_json: str) -> u16 needs { plasma.Handler, EdgeSink } {
     let decoded: Result<RequestEnvelope, std.json.Bad> = try {
@@ -178,9 +201,16 @@ pub fn handle_json_request(req_json: str) -> u16 needs { plasma.Handler, EdgeSin
     }
     EdgeSink.emit_response(std.json.encode(env))
     if resp.is_stream {
-        if !resp.chunks_bytes.is_empty() {
+        if !resp.stream_chunks.is_empty() {
+            for item in resp.stream_chunks {
+                match item {
+                    .Text(t) => EdgeSink.emit_chunk(t),
+                    .Bytes(b) => EdgeSink.emit_chunk_bytes(b),
+                }
+            }
+        } else if !resp.chunks_bytes.is_empty() {
             for bchunk in resp.chunks_bytes {
-                EdgeSink.emit_chunk(std.enc.base64_str(bchunk, .Standard))
+                EdgeSink.emit_chunk_bytes(bchunk)
             }
         } else if !resp.chunks.is_empty() {
             for chunk in resp.chunks {
@@ -193,10 +223,15 @@ pub fn handle_json_request(req_json: str) -> u16 needs { plasma.Handler, EdgeSin
     resp.status
 }
 
-/// Serializable outbound action for Cloudflare Workers Hibernating WebSockets.
+/// Serializable outbound action for Cloudflare Workers Hibernating WebSockets,
+/// supporting self sends, tag-filtered peer broadcasts, and targeted peer sends.
 @derive(Eq, Show, std.Json)
 pub struct WsWireAction {
     pub kind: str,
+    pub target: str = "self",
+    pub exclude_self: bool = false,
+    pub tag: Option<str> = .None,
+    pub peer_id: Option<str> = .None,
     pub text: Option<str> = .None,
     pub bytes_base64: Option<str> = .None,
     pub code: u16 = 1000,
@@ -214,25 +249,38 @@ pub struct WsEventEnvelope {
     pub reason: str = "",
 }
 
-/// Response envelope returned to the Hibernating WebSocket Durable Object host.
+/// Response envelope returned to the Hibernating WebSocket Durable Object host,
+/// carrying optional negotiated `protocol` and enriched `request` (for principal continuity).
 @derive(Eq, Show, std.Json)
 pub struct WsActionsEnvelope {
     pub accepted: bool = true,
     pub status: u16 = 101,
+    pub protocol: Option<str> = .None,
+    pub request: Option<plasma.Request> = .None,
     pub error: Option<str> = .None,
     pub actions: Vec<WsWireAction> = [],
+}
+
+priv fn msg_to_wire(msg: plasma.WsMessage, target: str, exclude_self: bool, tag: Option<str>, peer_id: Option<str>) -> WsWireAction {
+    match msg {
+        .Text(s) => WsWireAction { kind: "text", target: target.clone(), exclude_self, tag: tag.clone(), peer_id: peer_id.clone(), text: .Some(s.clone()) },
+        .Binary(b) => WsWireAction { kind: "binary", target: target.clone(), exclude_self, tag: tag.clone(), peer_id: peer_id.clone(), bytes_base64: .Some(std.enc.base64_str(b, .Standard)) },
+        .Ping(b) => WsWireAction { kind: "ping", target: target.clone(), exclude_self, tag: tag.clone(), peer_id: peer_id.clone(), bytes_base64: .Some(std.enc.base64_str(b, .Standard)) },
+        .Pong(b) => WsWireAction { kind: "pong", target: target.clone(), exclude_self, tag: tag.clone(), peer_id: peer_id.clone(), bytes_base64: .Some(std.enc.base64_str(b, .Standard)) },
+        .Close { code, reason } => WsWireAction { kind: "close", target: target.clone(), exclude_self, tag: tag.clone(), peer_id: peer_id.clone(), code, reason: reason.clone() },
+    }
 }
 
 priv fn actions_to_wire(actions: [plasma.WsAction]) -> Vec<WsWireAction> {
     let out: Vec<WsWireAction> = []
     for action in actions {
         match action {
-            .Send(msg) => match msg {
-                .Text(s) => out.push(WsWireAction { kind: "text", text: .Some(s.clone()) }),
-                .Binary(b) => out.push(WsWireAction { kind: "binary", bytes_base64: .Some(std.enc.base64_str(b, .Standard)) }),
-                .Ping(b) => out.push(WsWireAction { kind: "ping", bytes_base64: .Some(std.enc.base64_str(b, .Standard)) }),
-                .Pong(b) => out.push(WsWireAction { kind: "pong", bytes_base64: .Some(std.enc.base64_str(b, .Standard)) }),
-                .Close { code, reason } => out.push(WsWireAction { kind: "close", code, reason: reason.clone() }),
+            .Send(msg) => out.push(msg_to_wire(msg, "self", false, .None, .None)),
+            .Broadcast { msg, exclude_self, tag } => {
+                out.push(msg_to_wire(msg, "broadcast", exclude_self, tag, .None))
+            },
+            .SendTo { peer_id, msg } => {
+                out.push(msg_to_wire(msg, "peer", false, .None, .Some(peer_id.clone())))
             },
             .Close { code, reason } => out.push(WsWireAction { kind: "close", code, reason: reason.clone() }),
         }
@@ -253,10 +301,12 @@ pub fn handle_ws_event_json(event_json: str) -> str needs { plasma.WsHandler } {
         },
         .Ok(ev) => match ev.kind {
             "connect" => match plasma.WsHandler.on_connect(ev.request) {
-                .Ok(actions) => WsActionsEnvelope {
+                .Ok(conn_res) => WsActionsEnvelope {
                     accepted: true,
                     status: 101,
-                    actions: actions_to_wire(actions),
+                    protocol: conn_res.protocol,
+                    request: .Some(conn_res.req),
+                    actions: actions_to_wire(conn_res.actions),
                 },
                 .Err(err) => {
                     let resp = err.to_response()

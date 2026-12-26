@@ -386,6 +386,13 @@ pub enum SessionUpdate {
     Destroy,
 }
 
+/// Ordered chunk item for streaming responses preserving exact interleaving of text and binary data.
+@derive(Eq, Show, std.Json)
+pub enum StreamChunk {
+    Text(str),
+    Bytes(Vec<u8>),
+}
+
 /// Plain-value HTTP response supporting buffered, binary, and chunked/SSE bodies.
 @derive(Eq, Show, std.Json)
 pub struct Response {
@@ -395,6 +402,7 @@ pub struct Response {
     pub body_bytes: Option<Vec<u8>> = .None,
     pub chunks: Vec<str> = [],
     pub chunks_bytes: Vec<Vec<u8>> = [],
+    pub stream_chunks: Vec<StreamChunk> = [],
     pub is_stream: bool = false,
     pub session_update: Option<SessionUpdate> = .None,
 }
@@ -521,6 +529,18 @@ pub fn Response.with_added_header(move r: Response, name: str, value: str) -> Re
     let next = r.headers
     next.push(Header { name: name.clone(), value: value.clone() })
     Response { headers: move next, ..r }
+}
+
+/// Removes all response headers matching `name` (ASCII case-insensitive).
+pub fn Response.without_header(move r: Response, name: str) -> Response {
+    let want = ascii_lower(name)
+    let kept: Vec<Header> = []
+    for h in move r.headers {
+        if ascii_lower(h.name) != want {
+            kept.push(move h)
+        }
+    }
+    Response { headers: move kept, ..r }
 }
 
 /// Appends a `Set-Cookie` header for `cookie`.

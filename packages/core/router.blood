@@ -527,7 +527,13 @@ pub fn Router.dispatch(r: Router, req: Request, on_route: (str, Context) -> Resu
         .Matched(m) => {
             let resp = handle_result(on_route(m.route_name, m.ctx))
             if is_head || m.is_head_fallback {
-                Response { body: "", body_bytes: .None, chunks: [], is_stream: false, ..resp }
+                let blen = resp.body_len()
+                let with_len = if !resp.is_stream && resp.status != 204u16 && resp.status != 304u16 && resp.header("content-length").is_none() {
+                    resp.with_header("content-length", "$blen")
+                } else {
+                    resp
+                }
+                Response { body: "", body_bytes: .None, chunks: [], chunks_bytes: [], stream_chunks: [], is_stream: false, ..with_len }
             } else {
                 resp
             }

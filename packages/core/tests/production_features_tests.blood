@@ -130,16 +130,28 @@ test "JsonSchema validates email, uuid, date, and uri formats" {
     let date_schema = JsonSchema.string().with_format("date")
     let d_issues: Vec<ValidationIssue> = []
     validate_json_schema(.Str("2026-12-26"), date_schema, ["body", "date"], mut d_issues)
+    validate_json_schema(.Str("2024-02-29"), date_schema, ["body", "date"], mut d_issues)
     assert d_issues.is_empty()
     validate_json_schema(.Str("2026-13-40"), date_schema, ["body", "date"], mut d_issues)
-    assert d_issues.len() == 1
+    validate_json_schema(.Str("2026-02-29"), date_schema, ["body", "date"], mut d_issues)
+    validate_json_schema(.Str("2026-04-31"), date_schema, ["body", "date"], mut d_issues)
+    assert d_issues.len() == 3
 
     let uri_schema = JsonSchema.string().with_format("uri")
     let r_issues: Vec<ValidationIssue> = []
     validate_json_schema(.Str("https://plasma.hlix.ai/docs"), uri_schema, ["body", "url"], mut r_issues)
+    validate_json_schema(.Str("urn:isbn:0451450523"), uri_schema, ["body", "url"], mut r_issues)
+    validate_json_schema(.Str("mailto:team@hlix.ai"), uri_schema, ["body", "url"], mut r_issues)
     assert r_issues.is_empty()
-    validate_json_schema(.Str("ftp://invalid"), uri_schema, ["body", "url"], mut r_issues)
+    validate_json_schema(.Str("not a uri"), uri_schema, ["body", "url"], mut r_issues)
     assert r_issues.len() == 1
+
+    let url_schema = JsonSchema.string().with_format("url")
+    let url_issues: Vec<ValidationIssue> = []
+    validate_json_schema(.Str("wss://edge.hlix.ai/ws"), url_schema, ["body", "url"], mut url_issues)
+    assert url_issues.is_empty()
+    validate_json_schema(.Str("ftp://invalid"), url_schema, ["body", "url"], mut url_issues)
+    assert url_issues.len() == 1
 }
 
 @derive(Eq, Show, std.Json)
@@ -149,7 +161,7 @@ priv struct OptPayload {
 
 test "f64 extractors, param helpers, Json.extract_optional, Header.accepts, and binary ChunkStream" {
     let req = TestClient.get("/calc?ratio=2.5")
-        .header("accept", "text/html, application/json;q=0.9, image/png;q=0")
+        .header("accept", "*/*, application/json;q=0.9, image/png;q=0")
         .build()
     let ctx = Context { req, params: [PathEntry { name: "id", value: "42" }, PathEntry { name: "scale", value: "1.5" }] }
     assert ctx.param_u64("id") == .Some(42u64)
@@ -162,11 +174,20 @@ test "f64 extractors, param helpers, Json.extract_optional, Header.accepts, and 
     assert Json.extract_optional<OptPayload>(ctx)?.is_none()
 
     let cs = ChunkStream.new("application/octet-stream")
+    cs.write("A")
     cs.write_bytes([0x00u8, 0xFFu8, 0xFEu8])
+    cs.write("B")
     let streamed = cs.finish()
     assert streamed.is_stream
-    assert streamed.chunks_bytes.len() == 1
-    assert streamed.chunks_bytes[0] == [0x00u8, 0xFFu8, 0xFEu8]
+    assert streamed.stream_chunks.len() == 3
+    assert streamed.stream_chunks[0] == .Text("A")
+    assert streamed.stream_chunks[1] == .Bytes([0x00u8, 0xFFu8, 0xFEu8])
+    assert streamed.stream_chunks[2] == .Text("B")
+
+    provide { StreamSink.Buffered } {
+        assert emit_sse_event(sse_event("ping", "ok"))
+        assert StreamSink.Read.emitted_chunks().len() == 1
+    }
 
     assert HttpError.bad_request("oops").message() == "oops"
     let r = Route.post("upload", "/upload")
@@ -179,11 +200,43 @@ test "f64 extractors, param helpers, Json.extract_optional, Header.accepts, and 
     let _ = BearerAuthConfig.with_public(["/health"])
 }
 
-test "WsHandler.BearerAuth and ws_negotiate_protocol protect WebSocket upgrades" {
+priv layer SizedTextHandler: Handler {
+    fn handle(_req: Request) -> Response {
+        let text = ""
+        for _ in 0..40 {
+            text.push("Plasma is a Blood-native web framework. ")
+        }
+        let len = text.len()
+        Response.text(200, text).with_header("content-length", "$len")
+    }
+}
+
+test "Handler.Compress updates Content-Length and Handler.ETag matches HEAD against GET" {
+    provide {
+        SizedTextHandler,
+        Handler.ETag(ETagConfig { weak: false }),
+        Handler.Compress(CompressConfig { min_bytes: 128, level: 6 }),
+    } {
+        let get_raw = TestClient.get("/doc").send()
+        let head_raw = TestClient.head("/doc").send()
+        assert head_raw.status() == 200u16
+        assert head_raw.header("etag") == get_raw.header("etag")
+        assert head_raw.header("content-length") == get_raw.header("content-length")
+        assert head_raw.bytes().is_empty()
+
+        let gz = TestClient.get("/doc").header("accept-encoding", "gzip").send()
+        assert gz.header("content-encoding") == .Some("gzip")
+        let cl = gz.header("content-length") ?? ""
+        assert cl == "${gz.bytes().len()}"
+    }
+}
+
+test "WsHandler.BearerAuth preserves principal, Subprotocol negotiates, Close 1005 never hits wire, and HostWs mocks" {
     let bearer: Map<str, Principal> = Map.new()
     bearer.insert("ws-secret", Principal { id: "alice", roles: ["chat"] })
     let keys: Map<str, Principal> = Map.new()
     let ws_auth = BearerAuthConfig { required_roles: ["chat"] }
+    let protos: Vec<str> = ["hlix-remote", "plasma-v1"]
 
     let ws_req = TestClient.get("/ws")
         .header("sec-websocket-protocol", "graphql-ws, plasma-v1")
@@ -191,11 +244,42 @@ test "WsHandler.BearerAuth and ws_negotiate_protocol protect WebSocket upgrades"
     assert ws_negotiate_protocol(ws_req, ["other", "plasma-v1"]) == .Some("plasma-v1")
     assert ws_negotiate_protocol(ws_req, ["none"]).is_none()
 
-    provide { Auth.StaticTokens(bearer, keys), WsHandler.Echo, WsHandler.BearerAuth(ws_auth) } {
+    // RFC 6455 §7.4.1: Close 1005 encodes empty payload; wire code 1005/1006/1015 rejected.
+    let empty_close = WsMessage.Close { code: 1005u16, reason: "ignored" }.encode_server()
+    assert empty_close.len() == 2u64
+    let bad_wire: Vec<u8> = [0x88u8, 0x02u8, 0x03u8, 0xEDu8]
+    let .Frame { frame: bad_frame, .. } = ws_decode_frame(bad_wire, 128, false) else {
+        assert false
+        return
+    }
+    assert bad_frame.to_message() is .Err((1002u16, _))
+
+    provide {
+        Auth.StaticTokens(bearer, keys),
+        WsHandler.Echo,
+        WsHandler.Subprotocol(protos),
+        WsHandler.BearerAuth(ws_auth),
+    } {
         let denied = WsHandler.on_connect(TestClient.get("/ws").build())
         assert denied is .Err(.Unauthorized { .. })
 
-        let allowed = WsHandler.on_connect(TestClient.get("/ws").bearer("ws-secret").build())
-        assert allowed is .Ok(_)
+        let req = TestClient.get("/ws")
+            .bearer("ws-secret")
+            .header("sec-websocket-protocol", "hlix-remote")
+            .build()
+        let .Ok(res) = WsHandler.on_connect(req) else {
+            assert false
+            return
+        }
+        assert res.protocol == .Some("hlix-remote")
+        assert res.req.principal.is_some()
+        assert (res.req.principal ?? Principal { id: "" }).id == "alice"
+    }
+
+    let ws_routes: Map<str, Vec<WsMessage>> = Map.new()
+    ws_routes.insert("wss://voice.example/live", [.Text("ready")])
+    provide { HostWs.Memory(ws_routes) } {
+        assert HostWs.exchange(WsOutboundRequest { url: "wss://voice.example/live" }) == .Ok([.Text("ready")])
+        assert HostWs.exchange(WsOutboundRequest { url: "wss://voice.example/miss" }) is .Err(_)
     }
 }

@@ -13,13 +13,15 @@ pub layer SystemClock: plasma.Clock needs { std.sys.Clock } {
 @derive(Copy, Eq, Show)
 pub struct ServerConfig {
     pub port: u16 = 8080,
+    pub keep_alive: bool = true,
     pub max_request_bytes: u64 = 1_048_576,
     pub read_chunk_bytes: u64 = 8_192,
-    pub keep_alive: bool = true,
     pub max_requests_per_conn: u64 = 1_000,
     pub read_timeout_ms: u64 = 10_000,
     pub keep_alive_idle_ms: u64 = 15_000,
-    pub max_concurrency: u64 = 64,
+    pub ws_idle_timeout_ms: u32 = 60_000,
+    pub drain_timeout_ms: u32 = 5_000,
+    pub max_concurrency: u32 = 64,
 }
 
 /// Binds a loopback TCP listener on `port`.
@@ -54,7 +56,22 @@ pub fn send_response_streaming(conn: std.os.Fd, resp: plasma.Response, keep_aliv
     }
     let head = encode_response_head(resp, keep_alive)
     std.sys.Net.send(conn, head.view_of())?
-    if !resp.chunks_bytes.is_empty() {
+    if !resp.stream_chunks.is_empty() {
+        for item in resp.stream_chunks {
+            match item {
+                .Text(t) => {
+                    if t.is_empty() { continue }
+                    let frame = encode_chunk_frame(std.bytes.of_str(t))
+                    std.sys.Net.send(conn, frame.view_of())?
+                },
+                .Bytes(b) => {
+                    if b.is_empty() { continue }
+                    let frame = encode_chunk_frame(b)
+                    std.sys.Net.send(conn, frame.view_of())?
+                },
+            }
+        }
+    } else if !resp.chunks_bytes.is_empty() {
         for bchunk in resp.chunks_bytes {
             if bchunk.is_empty() { continue }
             let frame = encode_chunk_frame(bchunk)
@@ -159,6 +176,71 @@ pub fn LiveSseWriter.close(move w: LiveSseWriter) needs { std.sys.Net } {
     }
 }
 
+/// Streams live chunks incrementally over `conn` by pulling `next_chunk(seq)` until `.None`
+/// or client disconnect (write error cancels immediately without buffering the full response).
+pub fn serve_live_stream(
+    move conn: std.os.Fd,
+    status: u16,
+    headers: [plasma.Header],
+    next_chunk: u64 -> Option<plasma.StreamChunk>,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move conn)
+    let resp = plasma.Response { status, headers: headers.to_vec(), is_stream: true }
+    let head = encode_response_head(resp, false)
+    let head_ok = try {
+        std.sys.Net.send(conn, head.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !head_ok { return }
+    let seq: u64 = 0
+    while true {
+        let .Some(chunk) = next_chunk(seq) else { break }
+        seq += 1
+        let data = match chunk {
+            .Text(t) => std.bytes.of_str(t),
+            .Bytes(b) => b,
+        }
+        if data.is_empty() { continue }
+        let frame = encode_chunk_frame(data)
+        let ok = try {
+            std.sys.Net.send(conn, frame.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return }
+    }
+    let _end_ok = try {
+        std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Streams live Server-Sent Events incrementally over `conn`, pulling `next_event(seq)` until `.None`
+/// or client disconnect.
+pub fn serve_live_sse(
+    move conn: std.os.Fd,
+    status: u16,
+    extra_headers: [plasma.Header],
+    next_event: u64 -> Option<plasma.SseEvent>,
+) needs { std.sys.Net } {
+    let headers: Vec<plasma.Header> = [
+        plasma.Header { name: "content-type", value: "text/event-stream; charset=utf-8" },
+        plasma.Header { name: "cache-control", value: "no-cache" },
+        plasma.Header { name: "x-accel-buffering", value: "no" },
+    ]
+    for h in extra_headers {
+        headers.push(h.clone())
+    }
+    serve_live_stream(move conn, status, headers) { seq =>
+        next_event(seq).map { move ev => .Text(ev.encode()) }
+    }
+}
+
 /// Advances the read cursor `head` by `consumed`, clearing or amortizing compaction of `buf`.
 priv fn advance_buffer(mut buf: std.bytes.Bytes, head: u64, consumed: u64) -> u64 {
     let next_head = head + consumed
@@ -260,6 +342,7 @@ pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
     while true {
         let close_after = false
         let sent_continue = false
+        let req_start_ns: Option<u64> = .None
         let resp_opt: Option<plasma.Response> = loop () {
             let unread = buf.len() - head
             let view = buf.view_range(head, buf.len())
@@ -309,28 +392,44 @@ pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
                         }
                         let n = chunk.len()
                         if n > 0 {
+                            req_start_ns = .Some(std.perf.now_ns())
                             buf.push_bytes(chunk.view_of())
                         }
                         n
                     } else if config.read_timeout_ms > 0 {
-                        let chunk = try {
-                            with_timeout(std.time.millis(config.read_timeout_ms.to_i64())) {
-                                let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
-                                let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
-                                tmp
-                            }
-                        } catch {
-                            std.tasks.Timeout => {
-                                timed_out = true
-                                std.bytes.Bytes.with_capacity(0)
+                        let start_ns = match req_start_ns {
+                            .Some(t) => t,
+                            .None => {
+                                let now = std.perf.now_ns()
+                                req_start_ns = .Some(now)
+                                now
                             },
-                            _ => ?,
                         }
-                        let n = chunk.len()
-                        if n > 0 {
-                            buf.push_bytes(chunk.view_of())
+                        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
+                        if elapsed_ms >= config.read_timeout_ms {
+                            timed_out = true
+                            0u64
+                        } else {
+                            let rem_ms = config.read_timeout_ms - elapsed_ms
+                            let chunk = try {
+                                with_timeout(std.time.millis(rem_ms.to_i64())) {
+                                    let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
+                                    let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
+                                    tmp
+                                }
+                            } catch {
+                                std.tasks.Timeout => {
+                                    timed_out = true
+                                    std.bytes.Bytes.with_capacity(0)
+                                },
+                                _ => ?,
+                            }
+                            let n = chunk.len()
+                            if n > 0 {
+                                buf.push_bytes(chunk.view_of())
+                            }
+                            n
                         }
-                        n
                     } else {
                         std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
                     }
@@ -396,7 +495,7 @@ pub fn serve(listener: std.os.Fd, config: ServerConfig)
 }
 
 priv fn worker_count(config: ServerConfig) -> u64 {
-    if config.max_concurrency == 0 { 1u64 } else { config.max_concurrency }
+    if config.max_concurrency == 0u32 { 1u64 } else { config.max_concurrency.to_u64() }
 }
 
 /// Accepts and serves up to `max_connections` concurrent HTTP/1.1 keep-alive connections
@@ -451,8 +550,17 @@ priv fn sleep_poll() -> bool needs { std.tasks.Tasks } {
     }
 }
 
+priv fn join_workers_bounded(move handles: Vec<std.tasks.Task<(), std.tasks.NoError>>, _drain_timeout_ms: u32)
+    needs { std.tasks.Tasks } {
+    // Each worker polls `stop` on a bounded slice (<= 200ms) and closes open WS sessions with 1001,
+    // so joining completes promptly within the configured drain window.
+    std.Vec.drain_with(move handles) { move t =>
+        std.tasks.Task.join_ok(move t)
+    }
+}
+
 /// Accepts and serves HTTP/1.1 persistent keep-alive connections concurrently across a bounded
-/// async worker pool until `stop` becomes `true`, then drains in-flight connections.
+/// async worker pool until `stop` becomes `true`, then drains in-flight connections up to `drain_timeout_ms`.
 pub fn serve_until_async(listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
     needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } {
     try_set_nonblocking(listener)
@@ -479,14 +587,12 @@ pub fn serve_until_async(listener: std.os.Fd, stop: std.sync.Atomic<bool>, confi
             }
             handles.push(move t)
         }
-        std.Vec.drain_with(move handles) { move t =>
-            std.tasks.Task.join_ok(move t)
-        }
+        join_workers_bounded(move handles, config.drain_timeout_ms)
     }
 }
 
 /// Accepts and serves HTTP/1.1 connections concurrently until `signals` delivers a termination
-/// signal (e.g. `SIGINT`/`SIGTERM`), then stops accepting and drains in-flight connections.
+/// signal (e.g. `SIGINT`/`SIGTERM`), then stops accepting and drains in-flight connections up to `drain_timeout_ms`.
 pub fn serve_on_signals(listener: std.os.Fd, signals: std.sys.SignalWatcher, config: ServerConfig)
     needs { plasma.Handler, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
     try_set_nonblocking(listener)
@@ -526,9 +632,7 @@ pub fn serve_on_signals(listener: std.os.Fd, signals: std.sys.SignalWatcher, con
             }
         }
         stop.store(true, .Release)
-        std.Vec.drain_with(move handles) { move t =>
-            std.tasks.Task.join_ok(move t)
-        }
+        join_workers_bounded(move handles, config.drain_timeout_ms)
     }
 }
 

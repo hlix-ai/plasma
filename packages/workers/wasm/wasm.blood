@@ -6,11 +6,12 @@ namespace plasma.workers.wasm
 pub shareable extern service Js {
     fn emit_response(data: [u8]) = "plasma_emit_response";
     fn emit_chunk(data: [u8]) = "plasma_emit_chunk";
+    fn emit_chunk_bytes(data: [u8]) = "plasma_emit_chunk_bytes";
     fn now_ms() -> u64 = "plasma_now_ms";
     fn kv_get_len(key: [u8]) -> i32 = "plasma_kv_get_len";
     fn kv_get_take(mut dst: [u8]) = "plasma_kv_get_take";
-    fn kv_put(key: [u8], value: [u8]) = "plasma_kv_put";
-    fn kv_delete(key: [u8]) = "plasma_kv_delete";
+    fn kv_put(key: [u8], value: [u8]) -> i32 = "plasma_kv_put";
+    fn kv_delete(key: [u8]) -> i32 = "plasma_kv_delete";
     fn fetch_len(req_json: [u8]) -> i32 = "plasma_fetch_len";
     fn fetch_take(mut dst: [u8]) = "plasma_fetch_take";
 }
@@ -23,6 +24,9 @@ priv layer JsEdgeSink: plasma.workers.EdgeSink needs { Js } {
     fn emit_chunk(chunk: str) {
         Js.emit_chunk(std.bytes.of_str(chunk))
     }
+    fn emit_chunk_bytes(data: [u8]) {
+        Js.emit_chunk_bytes(data)
+    }
 }
 
 /// Adapts `Js.now_ms` to `plasma.Clock`.
@@ -32,21 +36,27 @@ priv layer JsClock: plasma.Clock needs { Js } {
     }
 }
 
-/// Adapts async JSPI KV bindings to `plasma.workers.HostKv`.
+/// Adapts async JSPI KV bindings to `plasma.workers.HostKv` with explicit error propagation.
 priv layer JsHostKv: plasma.workers.HostKv needs { Js } {
-    fn get(key: str) -> Option<str> {
+    fn get(key: str) -> Result<Option<str>, str> {
         let len = Js.kv_get_len(std.bytes.of_str(key))
-        if len < 0i32 { return .None }
-        if len == 0i32 { return .Some("") }
+        if len < -1i32 { return .Err("KV binding unavailable or get failed") }
+        if len == -1i32 { return .Ok(.None) }
+        if len == 0i32 { return .Ok(.Some("")) }
         let buf = std.bytes.Bytes.zeroed(len.to_u64())
         Js.kv_get_take(mut buf.slice_mut(0, len.to_u64()))
-        (try buf.into_str()).ok()
+        match try { buf.into_str()? } {
+            .Ok(val) => .Ok(.Some(val)),
+            .Err(_) => .Err("KV value is not valid UTF-8"),
+        }
     }
-    fn put(key: str, value: str) {
-        Js.kv_put(std.bytes.of_str(key), std.bytes.of_str(value))
+    fn put(key: str, value: str) -> Result<(), str> {
+        let rc = Js.kv_put(std.bytes.of_str(key), std.bytes.of_str(value))
+        if rc < 0i32 { .Err("KV binding unavailable or put failed") } else { .Ok(()) }
     }
-    fn delete(key: str) {
-        Js.kv_delete(std.bytes.of_str(key))
+    fn delete(key: str) -> Result<(), str> {
+        let rc = Js.kv_delete(std.bytes.of_str(key))
+        if rc < 0i32 { .Err("KV binding unavailable or delete failed") } else { .Ok(()) }
     }
 }
 
@@ -232,6 +242,18 @@ priv fn edge_router() -> plasma.Router {
                 .query_param("url", plasma.JsonSchema.string().with_format("uri"), true, "Target URL")
                 .response_schema(200, "text/plain", plasma.JsonSchema.string(), "Upstream response body")
         )
+        .route(
+            plasma.Route.get("bin_stream", "/bin-stream")
+                .summary("Stream exact raw binary chunks")
+                .tag("edge")
+                .response_binary(200, "application/octet-stream", "Streamed raw bytes")
+        )
+        .route(
+            plasma.Route.post("cron", "/cron")
+                .summary("Default scheduled cron handler endpoint")
+                .tag("edge")
+                .response_typed<EdgeHealth>(200, "Cron acknowledged")
+        )
 }
 
 priv layer EdgeAppHandler: plasma.Handler needs { plasma.workers.HostKv, plasma.workers.HostFetch } {
@@ -284,20 +306,25 @@ priv layer EdgeAppHandler: plasma.Handler needs { plasma.workers.HostKv, plasma.
                         "kv_get" => {
                             let key = plasma.Path.str(ctx, "key")?
                             match plasma.workers.HostKv.get(key) {
-                                .Some(value) => plasma.Response.json(200, KvValueOut { key, value }),
-                                .None => plasma.Response.not_found("kv key not found: $key"),
+                                .Ok(.Some(value)) => plasma.Response.json(200, KvValueOut { key, value }),
+                                .Ok(.None) => plasma.Response.not_found("kv key not found: $key"),
+                                .Err(msg) => plasma.HttpError.custom(503, "service_unavailable", msg).to_response(),
                             }
                         },
                         "kv_put" => {
                             let key = plasma.Path.str(ctx, "key")?
                             let value = plasma.RawBody.text(ctx)
-                            plasma.workers.HostKv.put(key, value)
-                            plasma.Response.json(200, KvValueOut { key, value })
+                            match plasma.workers.HostKv.put(key, value) {
+                                .Ok(()) => plasma.Response.json(200, KvValueOut { key, value }),
+                                .Err(msg) => plasma.HttpError.custom(503, "service_unavailable", msg).to_response(),
+                            }
                         },
                         "kv_delete" => {
                             let key = plasma.Path.str(ctx, "key")?
-                            plasma.workers.HostKv.delete(key)
-                            plasma.Response.no_content()
+                            match plasma.workers.HostKv.delete(key) {
+                                .Ok(()) => plasma.Response.no_content(),
+                                .Err(msg) => plasma.HttpError.custom(503, "service_unavailable", msg).to_response(),
+                            }
                         },
                         "proxy" => {
                             let url = plasma.Query.str(ctx, "url")?
@@ -306,6 +333,12 @@ priv layer EdgeAppHandler: plasma.Handler needs { plasma.workers.HostKv, plasma.
                                 .Err(msg) => plasma.HttpError.custom(502, "bad_gateway", msg).to_response(),
                             }
                         },
+                        "bin_stream" => {
+                            let s = plasma.ChunkStream.new("application/octet-stream")
+                            s.write_bytes([0x00u8, 0xFFu8, 0xFEu8])
+                            s.finish()
+                        },
+                        "cron" => plasma.Response.json(200, EdgeHealth { status: "ok", runtime: "cron" }),
                         _ => plasma.Response.not_found("unknown route"),
                     }
                 }
@@ -324,7 +357,7 @@ priv fn make_demo_tokens() -> (Map<str, plasma.Principal>, Map<str, plasma.Princ
 priv fn dispatch_edge_json(req_json: str) -> u16 needs { plasma.workers.EdgeSink, plasma.workers.HostKv, plasma.workers.HostFetch, plasma.Clock } {
     let (bearer, keys) = make_demo_tokens()
     let auth_cfg = plasma.BearerAuthConfig {
-        public_paths: ["/health", "/events", "/echo-query", "/echo-bytes", "/kv/*", "/proxy", "/items/*", "/openapi.json", "/docs", "/redoc"],
+        public_paths: ["/health", "/events", "/echo-query", "/echo-bytes", "/bin-stream", "/cron", "/kv/*", "/proxy", "/items/*", "/openapi.json", "/docs", "/redoc"],
     }
     let cors_cfg = plasma.CorsConfig {}
     let req_id_cfg = plasma.RequestIdConfig {}
@@ -376,11 +409,13 @@ pub fn handle_request(req_bytes: [u8]) -> u32 needs { Js } {
     }
 }
 
-/// Dispatches a JSON `WsEventEnvelope` for Cloudflare Workers Hibernating WebSockets.
+/// Dispatches a JSON `WsEventEnvelope` for Cloudflare Workers Hibernating WebSockets
+/// (with subprotocol negotiation support for `hlix-remote` and `plasma-v1`).
 @export("plasma_ws_event")
 pub fn handle_ws_event(event_bytes: [u8]) -> u32 needs { Js } {
     let raw: Result<str, std.Malformed> = try { std.text.from_utf8_slice(event_bytes)? }
-    provide { JsEdgeSink, plasma.WsHandler.Echo } {
+    let protos: Vec<str> = ["hlix-remote", "plasma-v1"]
+    provide { JsEdgeSink, plasma.WsHandler.Echo, plasma.WsHandler.Subprotocol(protos) } {
         match move raw {
             .Ok(text) => {
                 let out = plasma.workers.handle_ws_event_json(text)

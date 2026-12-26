@@ -160,7 +160,6 @@ test "http1 serve_on_signals exits cleanly when signal is injected" {
         assert std.sys.Signals.Test.open_count() == 0u64
     }
 }
-
 test "ServerConfig read_timeout_ms defaults positive and 408 reason is defined" {
     let cfg = ServerConfig {}
     assert cfg.read_timeout_ms > 0u64
@@ -250,5 +249,138 @@ test "http1 serve_on_signals_ws exits cleanly when signal is injected" {
             std.sys.IoError { .. } => false,
         }
         assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}
+
+priv layer PrincipalPingWsHandler: plasma.WsHandler {
+    fn on_connect(req: plasma.Request) -> Result<plasma.WsConnectResult, plasma.HttpError> {
+        .Ok(plasma.WsConnectResult.accept(req.clone()))
+    }
+    fn on_message(req: plasma.Request, msg: plasma.WsMessage) -> Vec<plasma.WsAction> {
+        let who = match req.principal {
+            .Some(p) => p.id.clone(),
+            .None => "anon",
+        }
+        match msg {
+            .Text(t) => [.Send(.Text("$who:$t"))],
+            // Deliberately emit a non-Pong action to verify transport still sends automatic Pong!
+            .Ping(_) => [.Send(.Text("saw-ping:$who"))],
+            .Close { code, reason } => [.Close { code, reason: reason.clone() }],
+            _ => [],
+        }
+    }
+    fn on_close(_req: plasma.Request, _code: u16, _reason: str) {}
+}
+
+test "http1 ws negotiates subprotocol, preserves principal, and auto-pongs even with handler actions" {
+    let bearer: Map<str, plasma.Principal> = Map.new()
+    bearer.insert("tok", plasma.Principal { id: "alice" })
+    let keys: Map<str, plasma.Principal> = Map.new()
+    let protos: Vec<str> = ["hlix-remote"]
+
+    let hs = "GET /ws HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok\r\nSec-WebSocket-Protocol: hlix-remote\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(hs)
+    let key: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    tx.push_bytes(plasma.WsMessage.Text("hi").encode_client(key).view_of())
+    tx.push_bytes(plasma.WsMessage.Ping([9u8, 8u8]).encode_client(key).view_of())
+    tx.push_bytes(plasma.WsMessage.Close { code: 1000u16, reason: "ok" }.encode_client(key).view_of())
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        plasma.Auth.StaticTokens(bearer, keys),
+        BinaryEchoHandler,
+        PrincipalPingWsHandler,
+        plasma.WsHandler.Subprotocol(protos),
+        plasma.WsHandler.BearerAuth(plasma.BearerAuthConfig {}),
+    } {
+        let listener = listen_localhost(8095)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8095), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, tx.view_of())?
+        serve_n_ws(listener, 1, ServerConfig { port: 8095 })?
+
+        let rx = std.bytes.Bytes.with_capacity(2048)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 2048)?
+        let wire = rx.view_of()
+        let .Some(end_pos) = find_header_end(wire) else {
+            assert false
+            return
+        }
+        let head = std.text.from_utf8_slice(wire[0..end_pos])?
+        assert head.contains("sec-websocket-protocol: hlix-remote")
+
+        let cursor = end_pos + 4
+        let .Frame { frame: f1, consumed: c1 } = plasma.ws_decode_frame(wire[cursor..wire.len()], 1024, false) else {
+            assert false
+            return
+        }
+        assert f1.to_message() == .Ok(.Text("alice:hi"))
+        cursor += c1
+
+        let .Frame { frame: f2, consumed: c2 } = plasma.ws_decode_frame(wire[cursor..wire.len()], 1024, false) else {
+            assert false
+            return
+        }
+        assert f2.to_message() == .Ok(.Pong([9u8, 8u8]))
+        cursor += c2
+
+        let .Frame { frame: f3, consumed: c3 } = plasma.ws_decode_frame(wire[cursor..wire.len()], 1024, false) else {
+            assert false
+            return
+        }
+        assert f3.to_message() == .Ok(.Text("saw-ping:alice"))
+        cursor += c3
+
+        let .Frame { frame: f4, consumed: _ } = plasma.ws_decode_frame(wire[cursor..wire.len()], 1024, false) else {
+            assert false
+            return
+        }
+        assert f4.to_message() == .Ok(.Close { code: 1000u16, reason: "ok" })
+    }
+}
+
+test "http1 encodes mixed text and binary StreamChunk items in exact order and streams live SSE" {
+    let cs = plasma.ChunkStream.new("application/octet-stream")
+    cs.write("A")
+    cs.write_bytes([0x00u8, 0xFFu8])
+    cs.write("B")
+    let wire = encode_response(cs.finish())
+    let raw = wire.view_of()
+    let .Some(end_pos) = find_header_end(raw) else {
+        assert false
+        return
+    }
+    let body: [u8] = raw[(end_pos + 4)..raw.len()]
+    assert body == [
+        '1', '\r', '\n', 'A', '\r', '\n',
+        '2', '\r', '\n', 0x00u8, 0xFFu8, '\r', '\n',
+        '1', '\r', '\n', 'B', '\r', '\n',
+        '0', '\r', '\n', '\r', '\n',
+    ]
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+    } {
+        let listener = listen_localhost(8096)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8096), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let conn = std.sys.Net.accept(listener)?
+        serve_live_sse(move conn, 200u16, []) { seq =>
+            if seq == 0 { .Some(plasma.sse_event("live", "first")) } else { .None }
+        }
+        let rx = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 512)?
+        let out = rx.to_str()?
+        assert out.contains("event: live\ndata: first\n\n")
+        assert out.ends_with("0\r\n\r\n")
     }
 }

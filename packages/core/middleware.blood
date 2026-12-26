@@ -665,12 +665,22 @@ priv fn is_304_preserved_header(name: str) -> bool {
 }
 
 /// Computes ETags on `GET`/`HEAD` `200` non-streaming responses and serves `304 Not Modified`
-/// when `If-None-Match` matches.
+/// when `If-None-Match` matches. For `HEAD`, fetches the `GET` representation so ETag matches `GET`.
 pub layer Handler.ETag(config: ETagConfig): Handler needs { Handler } {
     fn handle(req: Request) -> Response {
-        let resp = Handler.handle(req)
-        if (req.method != .GET && req.method != .HEAD) || resp.status != 200u16 || resp.is_stream {
-            return resp
+        let is_head = req.method == .HEAD
+        let inner_req = if is_head {
+            Request { method: .GET, ..req.clone() }
+        } else {
+            req.clone()
+        }
+        let resp = Handler.handle(inner_req)
+        if (req.method != .GET && !is_head) || resp.status != 200u16 || resp.is_stream {
+            return if is_head {
+                Response { body: "", body_bytes: .None, chunks: [], chunks_bytes: [], stream_chunks: [], is_stream: false, ..resp }
+            } else {
+                resp
+            }
         }
         let etag = match resp.header("etag") {
             .Some(existing) if !existing.trim().is_empty() => existing.trim(),
@@ -692,7 +702,17 @@ pub layer Handler.ETag(config: ETagConfig): Handler needs { Handler } {
                 return not_mod
             }
         }
-        resp
+        if is_head {
+            let blen = resp.body_len()
+            let head_resp = if resp.header("content-length").is_none() {
+                resp.with_header("content-length", "$blen")
+            } else {
+                resp
+            }
+            Response { body: "", body_bytes: .None, chunks: [], chunks_bytes: [], stream_chunks: [], is_stream: false, ..head_resp }
+        } else {
+            resp
+        }
     }
 }
 
@@ -794,13 +814,20 @@ pub layer Handler.Compress(config: CompressConfig): Handler needs { Handler } {
         if raw.len() < config.min_bytes {
             return resp
         }
+        let had_cl = resp.header("content-length").is_some()
         let compressed = std.compress.gzip.compress_level(raw, config.level)
         if compressed.len() >= raw.len() {
             return resp
         }
+        let comp_len = compressed.len()
         let out = resp.with_bytes(move compressed)
             .with_header("content-encoding", "gzip")
-        let out2 = append_vary(move out, "Accept-Encoding")
+        let out_cl = if had_cl {
+            out.with_header("content-length", "$comp_len")
+        } else {
+            out.without_header("content-length")
+        }
+        let out2 = append_vary(move out_cl, "Accept-Encoding")
         weaken_etag_if_strong(move out2)
     }
 }

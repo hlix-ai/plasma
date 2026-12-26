@@ -253,6 +253,15 @@ pub fn serve_file(req: plasma.Request, config: StaticConfig) -> Option<plasma.Re
     if file_stat.len > config.max_file_bytes {
         return .Some(plasma.HttpError.payload_too_large("static file exceeds max_file_bytes").to_response())
     }
+    // Verify canonical containment when real-OS resolve is supported (blocks symlink escapes).
+    if (try std.sys.Fs.resolve(config.root_dir)).ok() is .Some(real_root) {
+        if (try std.sys.Fs.resolve(resolved_path)).ok() is .Some(real_file) {
+            let norm_root = normalize_root(real_root)
+            if real_file != norm_root && !real_file.starts_with("$norm_root/") {
+                return .None
+            }
+        }
+    }
     let bytes = (try std.sys.Fs.read(resolved_path)).ok()?
     let total_len = bytes.len()
     let mime = mime_type_for_path(resolved_path)
@@ -276,38 +285,52 @@ pub fn serve_file(req: plasma.Request, config: StaticConfig) -> Option<plasma.Re
         }
     }
 
-    if config.enable_range {
-        if req.header("range") is .Some(range_hdr) {
-            match parse_byte_range(range_hdr, total_len) {
-                .Unsatisfiable => {
-                    return .Some(
-                        plasma.HttpError.custom(416, "range_not_satisfiable", "requested range not satisfiable")
-                            .to_response()
-                            .with_header("content-range", "bytes */$total_len")
-                    )
-                },
-                .Slice { start, end_incl } => {
-                    let slice_vec: Vec<u8> = []
-                    for i in start..(end_incl + 1) {
-                        slice_vec.push(bytes[i])
+    // RFC 9110 §14.2: Range applies only to GET, and If-Range requires strong ETag equality.
+    if config.enable_range && req.method == .GET {
+        let range_allowed = match req.header("if-range") {
+            .Some(if_range) => {
+                let trimmed = if_range.trim()
+                if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+                    false
+                } else {
+                    match etag_opt {
+                        .Some(tag) => trimmed == tag,
+                        .None => false,
                     }
-                    let slice_len = slice_vec.len()
-                    let resp = plasma.Response.bytes(206, mime, slice_vec)
-                        .with_header("accept-ranges", "bytes")
-                        .with_header("content-range", "bytes $start-$end_incl/$total_len")
-                        .with_header("content-length", "$slice_len")
-                    if !config.cache_control.is_empty() {
-                        resp = resp.with_header("cache-control", config.cache_control)
-                    }
-                    if etag_opt is .Some(tag) {
-                        resp = resp.with_header("etag", tag)
-                    }
-                    if req.method == .HEAD {
-                        resp = plasma.Response { body: "", body_bytes: .None, ..resp }
-                    }
-                    return .Some(resp)
-                },
-                .Ignore => {},
+                }
+            },
+            .None => true,
+        }
+        if range_allowed {
+            if req.header("range") is .Some(range_hdr) {
+                match parse_byte_range(range_hdr, total_len) {
+                    .Unsatisfiable => {
+                        return .Some(
+                            plasma.HttpError.custom(416, "range_not_satisfiable", "requested range not satisfiable")
+                                .to_response()
+                                .with_header("content-range", "bytes */$total_len")
+                        )
+                    },
+                    .Slice { start, end_incl } => {
+                        let slice_vec: Vec<u8> = []
+                        for i in start..(end_incl + 1) {
+                            slice_vec.push(bytes[i])
+                        }
+                        let slice_len = slice_vec.len()
+                        let resp = plasma.Response.bytes(206, mime, slice_vec)
+                            .with_header("accept-ranges", "bytes")
+                            .with_header("content-range", "bytes $start-$end_incl/$total_len")
+                            .with_header("content-length", "$slice_len")
+                        if !config.cache_control.is_empty() {
+                            resp = resp.with_header("cache-control", config.cache_control)
+                        }
+                        if etag_opt is .Some(tag) {
+                            resp = resp.with_header("etag", tag)
+                        }
+                        return .Some(resp)
+                    },
+                    .Ignore => {},
+                }
             }
         }
     }

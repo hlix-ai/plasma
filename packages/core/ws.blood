@@ -71,20 +71,70 @@ pub enum WsDecodeOutcome {
 @derive(Eq, Show, std.Json)
 pub enum WsAction {
     Send(WsMessage),
+    Broadcast { msg: WsMessage, exclude_self: bool = false, tag: Option<str> = .None },
+    SendTo { peer_id: str, msg: WsMessage },
     Close { code: u16, reason: str },
+}
+
+/// Accepted WebSocket connection result carrying the enriched `Request` (for principal continuity
+/// in `on_message`/`on_close`), optional negotiated `Sec-WebSocket-Protocol`, and initial actions.
+@derive(Eq, Show, std.Json)
+pub struct WsConnectResult {
+    pub req: Request,
+    pub protocol: Option<str> = .None,
+    pub actions: Vec<WsAction> = [],
+}
+
+/// Accepts a WebSocket upgrade preserving `req`.
+pub fn WsConnectResult.accept(move req: Request) -> WsConnectResult {
+    WsConnectResult { req: move req }
+}
+
+/// Sets the negotiated `Sec-WebSocket-Protocol` on `r`.
+pub fn WsConnectResult.with_protocol(move r: WsConnectResult, protocol: str) -> WsConnectResult {
+    WsConnectResult { protocol: .Some(protocol.clone()), ..r }
+}
+
+/// Sets initial outbound actions on `r`.
+pub fn WsConnectResult.with_actions(move r: WsConnectResult, move actions: Vec<WsAction>) -> WsConnectResult {
+    WsConnectResult { actions: move actions, ..r }
+}
+
+/// Outbound WebSocket exchange request for pure `caps: []` client integrations.
+@derive(Eq, Show, std.Json)
+pub struct WsOutboundRequest {
+    pub url: str,
+    pub protocols: Vec<str> = [],
+    pub headers: Vec<Header> = [],
+    pub send_messages: Vec<WsMessage> = [],
+}
+
+/// Optional outbound WebSocket service (host-provided or mocked with `HostWs.Memory`).
+pub shareable service HostWs {
+    fn exchange(req: WsOutboundRequest) -> Result<Vec<WsMessage>, str>
+}
+
+/// In-memory `HostWs` layer keyed by exact URL for offline testing.
+pub layer HostWs.Memory(routes: Map<str, Vec<WsMessage>>): HostWs {
+    fn exchange(req: WsOutboundRequest) -> Result<Vec<WsMessage>, str> {
+        match routes.get_cloned(req.url) {
+            .Some(msgs) => .Ok(msgs),
+            .None => .Err("no mock websocket response for url: ${req.url}"),
+        }
+    }
 }
 
 /// Blood-native WebSocket handler service (provided alongside `plasma.Handler`).
 pub shareable service WsHandler {
-    fn on_connect(req: Request) -> Result<Vec<WsAction>, HttpError>
+    fn on_connect(req: Request) -> Result<WsConnectResult, HttpError>
     fn on_message(req: Request, msg: WsMessage) -> Vec<WsAction>
     fn on_close(req: Request, code: u16, reason: str)
 }
 
 /// Built-in WebSocket echo handler (echoes Text/Binary, replies Pong to Ping, closes cleanly on Close).
 pub layer WsHandler.Echo: WsHandler {
-    fn on_connect(_req: Request) -> Result<Vec<WsAction>, HttpError> {
-        .Ok([])
+    fn on_connect(req: Request) -> Result<WsConnectResult, HttpError> {
+        .Ok(WsConnectResult.accept(req.clone()))
     }
     fn on_message(_req: Request, msg: WsMessage) -> Vec<WsAction> {
         match msg {
@@ -92,7 +142,13 @@ pub layer WsHandler.Echo: WsHandler {
             .Binary(b) => [.Send(.Binary(b.clone()))],
             .Ping(p) => [.Send(.Pong(p.clone()))],
             .Pong(_) => [],
-            .Close { code, reason } => [.Close { code, reason: reason.clone() }],
+            .Close { code, reason } => {
+                if code == 1005u16 {
+                    [.Close { code: 1005u16, reason: "" }]
+                } else {
+                    [.Close { code, reason: reason.clone() }]
+                }
+            },
         }
     }
     fn on_close(_req: Request, _code: u16, _reason: str) {}
@@ -100,16 +156,17 @@ pub layer WsHandler.Echo: WsHandler {
 
 /// Built-in WebSocket handler that rejects every upgrade attempt with 403 Forbidden.
 pub layer WsHandler.Reject: WsHandler {
-    fn on_connect(_req: Request) -> Result<Vec<WsAction>, HttpError> {
+    fn on_connect(_req: Request) -> Result<WsConnectResult, HttpError> {
         .Err(HttpError.forbidden("websocket upgrades disabled"))
     }
     fn on_message(_req: Request, _msg: WsMessage) -> Vec<WsAction> { [] }
     fn on_close(_req: Request, _code: u16, _reason: str) {}
 }
 
-/// Authenticates WebSocket upgrades via `Authorization: Bearer <token>` during `on_connect`.
+/// Authenticates WebSocket upgrades via `Authorization: Bearer <token>` during `on_connect`,
+/// propagating the enriched `Principal` via `WsConnectResult.req` to `on_message` and `on_close`.
 pub layer WsHandler.BearerAuth(config: BearerAuthConfig): WsHandler needs { WsHandler, Auth } {
-    fn on_connect(req: Request) -> Result<Vec<WsAction>, HttpError> {
+    fn on_connect(req: Request) -> Result<WsConnectResult, HttpError> {
         if path_is_public(req.path_only(), config.public_paths) {
             return WsHandler.on_connect(req)
         }
@@ -152,9 +209,10 @@ pub layer WsHandler.BearerAuth(config: BearerAuthConfig): WsHandler needs { WsHa
     }
 }
 
-/// Authenticates WebSocket upgrades via API key header (or optional query param) during `on_connect`.
+/// Authenticates WebSocket upgrades via API key header (or optional query param) during `on_connect`,
+/// propagating the enriched `Principal` via `WsConnectResult.req` to `on_message` and `on_close`.
 pub layer WsHandler.ApiKeyAuth(config: ApiKeyAuthConfig): WsHandler needs { WsHandler, Auth } {
-    fn on_connect(req: Request) -> Result<Vec<WsAction>, HttpError> {
+    fn on_connect(req: Request) -> Result<WsConnectResult, HttpError> {
         if path_is_public(req.path_only(), config.public_paths) {
             return WsHandler.on_connect(req)
         }
@@ -186,6 +244,27 @@ pub layer WsHandler.ApiKeyAuth(config: ApiKeyAuthConfig): WsHandler needs { WsHa
             return .Err(HttpError.forbidden("missing required role: $role"))
         }
         WsHandler.on_connect(req.clone().with_principal(move principal))
+    }
+    fn on_message(req: Request, msg: WsMessage) -> Vec<WsAction> {
+        WsHandler.on_message(req, msg)
+    }
+    fn on_close(req: Request, code: u16, reason: str) {
+        WsHandler.on_close(req, code, reason)
+    }
+}
+
+/// Automatically negotiates the first matching `Sec-WebSocket-Protocol` from `supported`
+/// during `on_connect` if the inner handler did not already select one.
+pub layer WsHandler.Subprotocol(supported: Vec<str>): WsHandler needs { WsHandler } {
+    fn on_connect(req: Request) -> Result<WsConnectResult, HttpError> {
+        let res = WsHandler.on_connect(req)?
+        if res.protocol.is_some() {
+            return .Ok(res)
+        }
+        match ws_negotiate_protocol(res.req, supported) {
+            .Some(proto) => .Ok(res.with_protocol(proto)),
+            .None => .Ok(res),
+        }
     }
     fn on_message(req: Request, msg: WsMessage) -> Vec<WsAction> {
         WsHandler.on_message(req, msg)
@@ -435,10 +514,13 @@ priv fn ws_message_to_frame(msg: WsMessage, masked: bool, mask_key: [u8; 4]) -> 
         },
         .Close { code, reason } => {
             let p: Vec<u8> = []
-            p.push(((code >> 8) & 0xFFu16).to_u8())
-            p.push((code & 0xFFu16).to_u8())
-            for b in std.bytes.of_str(reason) {
-                p.push(b)
+            // RFC 6455 §7.4.1: status code 1005 is reserved and must never be sent on the wire.
+            if code != 1005u16 && code != 0u16 {
+                p.push(((code >> 8) & 0xFFu16).to_u8())
+                p.push((code & 0xFFu16).to_u8())
+                for b in std.bytes.of_str(reason) {
+                    p.push(b)
+                }
             }
             WsFrame {
                 fin: true,
@@ -481,6 +563,9 @@ pub fn WsFrame.to_message(frame: WsFrame) -> Result<WsMessage, (u16, str)> {
                 return .Err((1002u16, "invalid 1-byte close frame payload"))
             }
             let code = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+            if code < 1000u16 || code == 1004u16 || code == 1005u16 || code == 1006u16 || code == 1015u16 || code >= 5000u16 {
+                return .Err((1002u16, "reserved or invalid close status code"))
+            }
             let reason_slice: [u8] = frame.payload[2..frame.payload.len()]
             match try { std.text.from_utf8_slice(reason_slice)? } {
                 .Ok(reason) => .Ok(.Close { code, reason }),

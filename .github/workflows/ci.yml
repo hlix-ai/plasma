@@ -111,9 +111,13 @@ jobs:
           echo "TLA2TOOLS_JAR=$HOME/.tla/tla2tools.jar" >> "$GITHUB_ENV"
 
       - name: Fetch Blood packages
+        env:
+          BLOOD_TOOLCHAIN: local
         run: blood pkg fetch
 
       - name: Run full verification suite
+        env:
+          BLOOD_TOOLCHAIN: local
         run: ./scripts/verify.sh
 
       - name: Check Markdown relative links

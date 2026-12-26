@@ -136,11 +136,13 @@ pub fn SseStream.finish(move s: SseStream) -> Response {
 /// Builds a streaming HTTP 200 `text/event-stream` response from `events`.
 pub fn Response.sse(events: [SseEvent]) -> Response {
     let chunks: Vec<str> = []
+    let stream_chunks: Vec<StreamChunk> = []
     let body: str = ""
     for ev in events {
         let encoded = ev.encode()
         body.push(encoded)
-        chunks.push(encoded)
+        chunks.push(encoded.clone())
+        stream_chunks.push(.Text(encoded))
     }
     Response {
         status: 200,
@@ -151,8 +153,48 @@ pub fn Response.sse(events: [SseEvent]) -> Response {
         ],
         body,
         chunks: move chunks,
+        stream_chunks: move stream_chunks,
         is_stream: true,
     }
+}
+
+/// Pure, cancellation-aware live streaming sink provided by transports or tests (`caps: []`).
+pub shareable service StreamSink {
+    fn emit_chunk(data: [u8]) -> bool
+    fn is_closed() -> bool
+}
+
+/// Read side of `StreamSink.Buffered` for offline assertions.
+pub shareable service StreamSink.Read {
+    fn emitted_chunks() -> Vec<Vec<u8>>
+}
+
+/// In-memory thread-safe `StreamSink` capturing emitted chunks for offline tests.
+pub layer StreamSink.Buffered: StreamSink, StreamSink.Read {
+    let items: std.sync.Mutex<Vec<Vec<u8>>> = std.sync.Mutex.new([])
+    fn emit_chunk(data: [u8]) -> bool {
+        let copied: Vec<u8> = []
+        for b in data {
+            copied.push(b)
+        }
+        items.with { mut list => list.push(move copied) }
+        true
+    }
+    fn is_closed() -> bool { false }
+    fn emitted_chunks() -> Vec<Vec<u8>> {
+        items.with { list => list.clone() }
+    }
+}
+
+/// No-op `StreamSink` for handlers executed without live streaming transport.
+pub layer StreamSink.Null: StreamSink {
+    fn emit_chunk(_data: [u8]) -> bool { false }
+    fn is_closed() -> bool { true }
+}
+
+/// Emits a single `SseEvent` frame immediately through the active `StreamSink`.
+pub fn emit_sse_event(ev: SseEvent) -> bool needs { StreamSink } {
+    StreamSink.emit_chunk(std.bytes.of_str(ev.encode()))
 }
 
 /// Reads the `Last-Event-ID` header from `ctx`, if present.
@@ -235,6 +277,7 @@ pub fn parse_sse_events(raw: str) -> Vec<SseEvent> {
 pub struct ChunkStream {
     priv chunks: Vec<str>,
     priv chunks_bytes: Vec<Vec<u8>>,
+    priv stream_chunks: Vec<StreamChunk>,
     priv status: u16,
     priv content_type: str,
     priv headers: Vec<Header>,
@@ -242,7 +285,14 @@ pub struct ChunkStream {
 
 /// Creates a chunked stream with `content_type`.
 pub fn ChunkStream.new(content_type: str) -> ChunkStream {
-    ChunkStream { chunks: [], chunks_bytes: [], status: 200, content_type: content_type.clone(), headers: [] }
+    ChunkStream {
+        chunks: [],
+        chunks_bytes: [],
+        stream_chunks: [],
+        status: 200,
+        content_type: content_type.clone(),
+        headers: [],
+    }
 }
 
 /// Creates an `application/x-ndjson` chunked stream.
@@ -265,6 +315,7 @@ pub fn ChunkStream.with_header(move s: ChunkStream, name: str, value: str) -> Ch
 /// Appends a raw text chunk.
 pub fn ChunkStream.write(mut s: ChunkStream, chunk: str) {
     s.chunks.push(chunk.clone())
+    s.stream_chunks.push(.Text(chunk.clone()))
 }
 
 /// Appends a raw binary chunk (preserving non-UTF-8 bytes).
@@ -273,18 +324,23 @@ pub fn ChunkStream.write_bytes(mut s: ChunkStream, data: [u8]) {
     for b in data {
         copied.push(b)
     }
-    s.chunks_bytes.push(move copied)
+    s.chunks_bytes.push(copied.clone())
+    s.stream_chunks.push(.Bytes(move copied))
 }
 
 /// Appends a line terminated by `\n`.
 pub fn ChunkStream.write_line(mut s: ChunkStream, line: str) {
-    s.chunks.push("$line\n")
+    let entry = "$line\n"
+    s.chunks.push(entry.clone())
+    s.stream_chunks.push(.Text(entry))
 }
 
 /// Appends a JSON-encoded value followed by `\n` (NDJSON).
 pub fn ChunkStream.write_json_line<T: std.Json>(mut s: ChunkStream, value: T) {
     let encoded = std.json.encode(value)
-    s.chunks.push("$encoded\n")
+    let entry = "$encoded\n"
+    s.chunks.push(entry.clone())
+    s.stream_chunks.push(.Text(entry))
 }
 
 /// Finalizes the stream into a streaming `Response`.
@@ -299,6 +355,7 @@ pub fn ChunkStream.finish(move s: ChunkStream) -> Response {
         body,
         chunks: move s.chunks,
         chunks_bytes: move s.chunks_bytes,
+        stream_chunks: move s.stream_chunks,
         is_stream: true,
     }
     for h in move s.headers {

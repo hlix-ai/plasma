@@ -118,7 +118,7 @@ describe("Plasma Cloudflare Workers Wasm runtime", () => {
     if (!mod) return;
     const worker = createPlasmaWorker(mod);
 
-    // Exact non-UTF-8 binary round-trip via base64 envelope
+    // Exact non-UTF-8 binary round-trip via base64 envelope (both octet-stream and unknown protobuf MIME)
     const raw = new Uint8Array([0x00, 0xff, 0xfe, 0x80, 0x89, 0x50, 0x4e, 0x47]);
     const binRes = await worker.fetch(
       new Request("https://edge.example/echo-bytes", {
@@ -129,6 +129,32 @@ describe("Plasma Cloudflare Workers Wasm runtime", () => {
     );
     assert.equal(binRes.status, 200);
     assert.deepEqual(new Uint8Array(await binRes.arrayBuffer()), raw);
+
+    const pbBytes = new Uint8Array([0x00, 0xff, 0xfe]);
+    const pbRes = await worker.fetch(
+      new Request("https://edge.example/echo-bytes", {
+        method: "POST",
+        headers: { "content-type": "application/protobuf" },
+        body: pbBytes,
+      })
+    );
+    assert.equal(pbRes.status, 200);
+    assert.deepEqual(new Uint8Array(await pbRes.arrayBuffer()), pbBytes);
+
+    // Byte-exact binary chunked stream (must NOT emit Base64 ASCII text)
+    const streamRes = await worker.fetch(new Request("https://edge.example/bin-stream"));
+    assert.equal(streamRes.status, 200);
+    assert.deepEqual(new Uint8Array(await streamRes.arrayBuffer()), new Uint8Array([0x00, 0xff, 0xfe]));
+
+    // Missing KV binding returns explicit 503 instead of silent 404/no-op
+    const noKv = await worker.fetch(new Request("https://edge.example/kv/greeting"));
+    assert.equal(noKv.status, 503);
+
+    // Default scheduled handler invokes POST /cron cleanly
+    const defaultCron = await worker.scheduled({ scheduledTime: 9999, cron: "*/15 * * * *" }, {}, {
+      waitUntil: () => {},
+    });
+    assert.equal(defaultCron.status, 200);
 
     // Async JSPI host KV binding (get, put, delete) and outbound HostFetch proxy
     const kvMap = new Map([["greeting", "hello-jspi"]]);
@@ -204,12 +230,19 @@ describe("Plasma Cloudflare Workers Wasm runtime", () => {
       send: (msg) => sent.push(msg),
       close: (code, reason) => sent.push({ closed: true, code, reason }),
     };
-    const upgrade = await doInstance.fetch(new Request("https://edge.example/ws"));
+    const upgrade = await doInstance.fetch(
+      new Request("https://edge.example/ws", {
+        headers: { "sec-websocket-protocol": "hlix-remote" },
+      })
+    );
     assert.equal(upgrade.status, 200);
     assert.equal(upgrade.headers.get("x-plasma-ws-status"), "101");
+    assert.equal(upgrade.headers.get("x-plasma-ws-protocol"), "hlix-remote");
     const upgradeJson = await upgrade.json();
     assert.equal(upgradeJson.accepted, true);
     assert.equal(upgradeJson.status, 101);
+    assert.equal(upgradeJson.protocol, "hlix-remote");
+    assert.ok(upgradeJson.request);
 
     await doInstance.webSocketMessage(fakeWs, "hello-hibernating");
     await doInstance.webSocketMessage(fakeWs, new Uint8Array([0x00, 0xff, 0x7f]).buffer);

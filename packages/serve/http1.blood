@@ -343,7 +343,26 @@ pub fn encode_response_with_keep_alive(resp: plasma.Response, keep_alive: bool) 
             out.push_str(conn_hdr)
         }
         out.push_str("\r\n")
-        if !resp.chunks_bytes.is_empty() {
+        if !resp.stream_chunks.is_empty() {
+            for item in resp.stream_chunks {
+                match item {
+                    .Text(t) => {
+                        if t.is_empty() { continue }
+                        push_hex_minimal(mut out, t.len())
+                        out.push_str("\r\n")
+                        out.push_str(t)
+                        out.push_str("\r\n")
+                    },
+                    .Bytes(b) => {
+                        if b.is_empty() { continue }
+                        push_hex_minimal(mut out, b.len())
+                        out.push_str("\r\n")
+                        out.push_bytes(b)
+                        out.push_str("\r\n")
+                    },
+                }
+            }
+        } else if !resp.chunks_bytes.is_empty() {
             for bchunk in resp.chunks_bytes {
                 if bchunk.is_empty() { continue }
                 push_hex_minimal(mut out, bchunk.len())

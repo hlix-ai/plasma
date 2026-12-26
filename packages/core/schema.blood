@@ -972,24 +972,68 @@ priv fn validate_string_format(format: str, s: str) -> Option<str> {
                 }
                 idx += 1
             }
+            let year = (s.byte(0) - '0').to_u64() * 1000u64
+                + (s.byte(1) - '0').to_u64() * 100u64
+                + (s.byte(2) - '0').to_u64() * 10u64
+                + (s.byte(3) - '0').to_u64()
             let month = (s.byte(5) - '0').to_u64() * 10u64 + (s.byte(6) - '0').to_u64()
             let day = (s.byte(8) - '0').to_u64() * 10u64 + (s.byte(9) - '0').to_u64()
-            if month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 {
+            if month < 1u64 || month > 12u64 || day < 1u64 {
+                return .Some("Input should be a valid ISO date (YYYY-MM-DD)")
+            }
+            let is_leap = (year % 4u64 == 0u64 && year % 100u64 != 0u64) || (year % 400u64 == 0u64)
+            let max_day: u64 = match month {
+                2u64 => if is_leap { 29u64 } else { 28u64 },
+                4u64 | 6u64 | 9u64 | 11u64 => 30u64,
+                _ => 31u64,
+            }
+            if day > max_day {
                 return .Some("Input should be a valid ISO date (YYYY-MM-DD)")
             }
             .None
         },
-        "uri" | "url" => {
+        "uri" => {
+            let colon = try { s.find(":")? } catch { NotFound => return .Some("Input should be a valid URI") }
+            if colon == 0 || colon + 1 >= s.len() {
+                return .Some("Input should be a valid URI")
+            }
+            let first = s.byte(0)
+            if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+                return .Some("Input should be a valid URI")
+            }
+            for i in 1..colon {
+                let b = s.byte(i)
+                let ok = (b >= 'a' && b <= 'z')
+                    || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9')
+                    || b == '+'
+                    || b == '-'
+                    || b == '.'
+                if !ok {
+                    return .Some("Input should be a valid URI")
+                }
+            }
+            for i in (colon + 1)..s.len() {
+                let b = s.byte(i)
+                if b <= 32u8 || b == 127u8 {
+                    return .Some("Input should be a valid URI")
+                }
+            }
+            .None
+        },
+        "url" => {
             let low = ascii_lower(s)
             let rest = if low.starts_with("https://") {
                 slice_from(s, 8)
-            } else if low.starts_with("http://") {
-                slice_from(s, 7)
+            } else if low.starts_with("http://") || low.starts_with("wss://") {
+                slice_from(s, if low.starts_with("http://") { 7 } else { 6 })
+            } else if low.starts_with("ws://") {
+                slice_from(s, 5)
             } else {
-                return .Some("Input should be a valid HTTP/HTTPS URL")
+                return .Some("Input should be a valid HTTP(S)/WS(S) URL")
             }
             if rest.is_empty() || rest.starts_with("/") || rest.contains(" ") || rest.contains("\r") || rest.contains("\n") {
-                return .Some("Input should be a valid HTTP/HTTPS URL")
+                return .Some("Input should be a valid HTTP(S)/WS(S) URL")
             }
             .None
         },

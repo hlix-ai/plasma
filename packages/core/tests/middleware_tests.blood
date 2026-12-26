@@ -136,3 +136,21 @@ test "api key auth middleware supports header and query param plus role checks" 
         assert ok_q.body().contains("user=svc-1")
     }
 }
+
+test "security headers middleware sets defaults and optional csp hsts permissions policy" {
+    let cfg = SecurityHeadersConfig {
+        content_security_policy: .Some("default-src 'self'"),
+        strict_transport_security: .Some("max-age=63072000; includeSubDomains"),
+        permissions_policy: .Some("geolocation=()"),
+    }
+    provide { TestAppHandler, Handler.SecurityHeaders(cfg) } {
+        let res = TestClient.get("/health").send()
+        assert res.status() == 200
+        assert res.header("x-content-type-options") == .Some("nosniff")
+        assert res.header("x-frame-options") == .Some("DENY")
+        assert res.header("referrer-policy") == .Some("strict-origin-when-cross-origin")
+        assert res.header("content-security-policy") == .Some("default-src 'self'")
+        assert res.header("strict-transport-security") == .Some("max-age=63072000; includeSubDomains")
+        assert res.header("permissions-policy") == .Some("geolocation=()")
+    }
+}

@@ -363,6 +363,43 @@ pub layer Handler.Session(config: SessionConfig): Handler needs { Handler, Sessi
     }
 }
 
+/// Configuration for `Handler.SecurityHeaders`.
+@derive(Eq, Show)
+pub struct SecurityHeadersConfig {
+    pub x_content_type_options: str = "nosniff",
+    pub x_frame_options: str = "DENY",
+    pub referrer_policy: str = "strict-origin-when-cross-origin",
+    pub content_security_policy: Option<str> = .None,
+    pub strict_transport_security: Option<str> = .None,
+    pub permissions_policy: Option<str> = .None,
+}
+
+/// Applies hardened HTTP security response headers to every response.
+pub layer Handler.SecurityHeaders(config: SecurityHeadersConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        let resp = Handler.handle(req)
+        if !config.x_content_type_options.is_empty() {
+            resp = resp.with_header("x-content-type-options", config.x_content_type_options)
+        }
+        if !config.x_frame_options.is_empty() {
+            resp = resp.with_header("x-frame-options", config.x_frame_options)
+        }
+        if !config.referrer_policy.is_empty() {
+            resp = resp.with_header("referrer-policy", config.referrer_policy)
+        }
+        if config.content_security_policy is .Some(csp) {
+            resp = resp.with_header("content-security-policy", csp)
+        }
+        if config.strict_transport_security is .Some(hsts) {
+            resp = resp.with_header("strict-transport-security", hsts)
+        }
+        if config.permissions_policy is .Some(pp) {
+            resp = resp.with_header("permissions-policy", pp)
+        }
+        resp
+    }
+}
+
 /// Configuration for `Handler.RateLimit`.
 @derive(Eq, Show)
 pub struct RateLimitConfig {
@@ -377,17 +414,71 @@ priv struct RateWindow {
     count: u64,
 }
 
-@derive(Copy)
-priv struct RateDecision {
-    allowed: bool,
-    remaining: u64,
-    reset_secs: u64,
-    retry_after_secs: u64,
+/// Result of a single fixed-window rate-limit check.
+@derive(Copy, Eq, Show)
+pub struct RateDecision {
+    pub allowed: bool,
+    pub remaining: u64,
+    pub reset_secs: u64,
+    pub retry_after_secs: u64,
+}
+
+/// Stateful fixed-window rate limiter shared by `Handler.RateLimit` and formal conformance tests.
+pub struct RateLimiter {
+    pub config: RateLimitConfig,
+    priv buckets: Map<str, RateWindow>,
+}
+
+/// Creates a new empty `RateLimiter` for `config`.
+pub fn RateLimiter.new(config: RateLimitConfig) -> RateLimiter {
+    RateLimiter { config: config.clone(), buckets: Map.new() }
+}
+
+/// Evaluates and records a request for `key` at timestamp `now_ms`.
+pub fn RateLimiter.check(mut rl: RateLimiter, key: str, now_ms: u64) -> RateDecision {
+    let window_ms = if rl.config.window_ms == 0 { 1u64 } else { rl.config.window_ms }
+    let current = match rl.buckets.get_cloned(key) {
+        .Some(win) if now_ms >= win.window_start_ms && (now_ms - win.window_start_ms) < window_ms => win,
+        _ => RateWindow { window_start_ms: now_ms, count: 0u64 },
+    }
+    let elapsed = if now_ms >= current.window_start_ms { now_ms - current.window_start_ms } else { 0u64 }
+    let rem_ms = if elapsed < window_ms { window_ms - elapsed } else { 0u64 }
+    let reset_secs = if rem_ms == 0 { 1u64 } else { (rem_ms + 999u64) / 1000u64 }
+    if current.count >= rl.config.max_requests {
+        rl.buckets.insert(key.clone(), current)
+        RateDecision {
+            allowed: false,
+            remaining: 0u64,
+            reset_secs,
+            retry_after_secs: reset_secs,
+        }
+    } else {
+        let next_count = current.count + 1
+        rl.buckets.insert(key.clone(), RateWindow { window_start_ms: current.window_start_ms, count: next_count })
+        RateDecision {
+            allowed: true,
+            remaining: rl.config.max_requests - next_count,
+            reset_secs,
+            retry_after_secs: 0u64,
+        }
+    }
+}
+
+/// Returns `(window_start_ms, count)` for `key` if a bucket exists.
+pub fn RateLimiter.bucket_info(rl: RateLimiter, key: str) -> Option<(u64, u64)> {
+    match rl.buckets.get_cloned(key) {
+        .Some(win) => .Some((win.window_start_ms, win.count)),
+        .None => .None,
+    }
+}
+
+priv fn new_rate_limiter_mutex(config: RateLimitConfig) -> std.sync.Mutex<RateLimiter> {
+    std.sync.Mutex.new(RateLimiter.new(config))
 }
 
 /// Fixed-window rate limiter keyed by principal ID, optional header, client IP, or `"global"`.
 pub layer Handler.RateLimit(config: RateLimitConfig): Handler needs { Handler, Clock } {
-    let buckets: std.sync.Mutex<Map<str, RateWindow>> = std.sync.Mutex.new(Map.new())
+    let limiter: std.sync.Mutex<RateLimiter> = new_rate_limiter_mutex(config)
     fn handle(req: Request) -> Response {
         let key: str = if config.key_header is .Some(hname) {
             req.header(hname) ?? "global"
@@ -399,33 +490,7 @@ pub layer Handler.RateLimit(config: RateLimitConfig): Handler needs { Handler, C
             "global"
         }
         let now = Clock.now_ms()
-        let window_ms = if config.window_ms == 0 { 1u64 } else { config.window_ms }
-        let decision: RateDecision = buckets.with { mut map =>
-            let current = match map.get_cloned(key) {
-                .Some(win) if now >= win.window_start_ms && (now - win.window_start_ms) < window_ms => win,
-                _ => RateWindow { window_start_ms: now, count: 0u64 },
-            }
-            let elapsed = if now >= current.window_start_ms { now - current.window_start_ms } else { 0u64 }
-            let rem_ms = if elapsed < window_ms { window_ms - elapsed } else { 0u64 }
-            let reset_secs = if rem_ms == 0 { 1u64 } else { (rem_ms + 999u64) / 1000u64 }
-            if current.count >= config.max_requests {
-                RateDecision {
-                    allowed: false,
-                    remaining: 0u64,
-                    reset_secs,
-                    retry_after_secs: reset_secs,
-                }
-            } else {
-                let next_count = current.count + 1
-                map.insert(key.clone(), RateWindow { window_start_ms: current.window_start_ms, count: next_count })
-                RateDecision {
-                    allowed: true,
-                    remaining: config.max_requests - next_count,
-                    reset_secs,
-                    retry_after_secs: 0u64,
-                }
-            }
-        }
+        let decision: RateDecision = limiter.with { mut rl => rl.check(key, now) }
         if !decision.allowed {
             return HttpError.too_many_requests("rate limit exceeded", decision.retry_after_secs)
                 .to_response()

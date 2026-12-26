@@ -217,5 +217,11 @@ test "fuzz query cookie and sse parsers never trap on arbitrary ascii strings" (
     let _ = try Query.parse(input)
     let _ = Cookie.parse_header(input)
     let _ = parse_sse_events(input)
+    let _ = try Multipart.extract(Context.from_request(Request {
+        method: .POST,
+        path: "/upload",
+        headers: [Header { name: "content-type", value: "multipart/form-data; boundary=b" }],
+        body: input,
+    }))
     assert true
 }

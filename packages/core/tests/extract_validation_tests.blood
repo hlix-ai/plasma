@@ -156,3 +156,30 @@ test "validator helpers cover email slug range and enum checks" {
     assert !v.is_valid()
     assert v.issues().len() == 4
 }
+
+test "multipart extractor parses fields and file uploads and rejects malformed bodies" {
+    let body = "--bnd123\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nReport\r\n--bnd123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.txt\"\r\nContent-Type: text/plain\r\n\r\nhello world\r\n--bnd123--\r\n"
+    let ctx = Context.from_request(Request {
+        method: .POST,
+        path: "/upload",
+        headers: [Header { name: "content-type", value: "multipart/form-data; boundary=\"bnd123\"" }],
+        body,
+    })
+    let mp = Multipart.extract(ctx)?
+    assert mp.require_field("title")? == "Report"
+    let .Some(file) = mp.file("file") else { fail HttpError.internal("missing uploaded file") }
+    assert file.filename == .Some("note.txt")
+    assert file.content_type == "text/plain"
+    assert file.body == "hello world"
+
+    let no_ct = Context.from_request(Request { method: .POST, path: "/upload", body: "x" })
+    assert (try Multipart.extract(no_ct)) is .Err(HttpError.Validation { .. })
+
+    let bad_end = Context.from_request(Request {
+        method: .POST,
+        path: "/upload",
+        headers: [Header { name: "content-type", value: "multipart/form-data; boundary=abc" }],
+        body: "--abc\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nval",
+    })
+    assert (try Multipart.extract(bad_end)) is .Err(HttpError.Validation { .. })
+}

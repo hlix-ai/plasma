@@ -642,3 +642,191 @@ pub fn RawBody.text(ctx: Context) -> str {
 pub fn RawBody.bytes(ctx: Context) -> Vec<u8> {
     std.bytes.of_str(ctx.req.body)
 }
+
+/// A single parsed part from a `multipart/form-data` request body.
+@derive(Eq, Show)
+pub struct MultipartPart {
+    pub name: str,
+    pub filename: Option<str> = .None,
+    pub content_type: str = "text/plain",
+    pub body: str,
+}
+
+/// Parsed `multipart/form-data` request body extractor.
+@derive(Eq, Show)
+pub struct Multipart {
+    pub parts: Vec<MultipartPart> = [],
+}
+
+/// Extracts and parses a `multipart/form-data` request body using the `boundary` from `Content-Type`.
+pub fn Multipart.extract(ctx: Context) -> Multipart fails { HttpError } {
+    let .Some(ct) = ctx.req.header("content-type") else {
+        fail HttpError.validation_one(["header", "content-type"], "missing", "Missing multipart/form-data Content-Type header")
+    }
+    if !ascii_lower(ct).contains("multipart/form-data") {
+        fail HttpError.validation_one(["header", "content-type"], "value_error", "Expected multipart/form-data Content-Type")
+    }
+    let .Some(boundary) = extract_multipart_boundary(ct) else {
+        fail HttpError.validation_one(["header", "content-type"], "value_error", "Missing or empty multipart boundary")
+    }
+    let delim = "--$boundary"
+    let raw_sections = ctx.req.body.split(delim)
+    if raw_sections.len() < 2 {
+        fail HttpError.validation_one(["body"], "multipart_invalid", "Malformed multipart body: missing boundary delimiters")
+    }
+    let parts: Vec<MultipartPart> = []
+    let saw_end = false
+    for i in 1..raw_sections.len() {
+        let section = raw_sections[i]
+        if section.starts_with("--") {
+            saw_end = true
+            break
+        }
+        let trimmed = strip_leading_crlf(section)
+        if trimmed.is_empty() { continue }
+        let (head, body) = match split_multipart_part(trimmed) {
+            .Some(pair) => pair,
+            .None => fail HttpError.validation_one(["body"], "multipart_invalid", "Malformed multipart part: missing header separator"),
+        }
+        let name: str = ""
+        let filename: Option<str> = .None
+        let content_type: str = "text/plain"
+        for line in head.split("\n") {
+            let clean = strip_trailing_cr(line)
+            if clean.is_empty() { continue }
+            let colon = try { clean.find(":")? } catch {
+                NotFound => fail HttpError.validation_one(["body"], "multipart_invalid", "Malformed multipart part header"),
+            }
+            let hname = ascii_lower(slice_range(clean, 0, colon).trim())
+            let hval = slice_from(clean, colon + 1).trim()
+            if hname == "content-disposition" {
+                if extract_disposition_param(hval, "name") is .Some(n) {
+                    name = n
+                }
+                filename = extract_disposition_param(hval, "filename")
+            } else if hname == "content-type" && !hval.is_empty() {
+                content_type = hval
+            }
+        }
+        if name.is_empty() {
+            fail HttpError.validation_one(["body"], "multipart_invalid", "Multipart part missing Content-Disposition name")
+        }
+        parts.push(MultipartPart {
+            name,
+            filename,
+            content_type,
+            body: strip_trailing_crlf(body),
+        })
+    }
+    if !saw_end {
+        fail HttpError.validation_one(["body"], "multipart_invalid", "Malformed multipart body: missing closing boundary")
+    }
+    Multipart { parts: move parts }
+}
+
+/// Returns the text body of the first non-file field named `name`.
+pub fn Multipart.field(m: Multipart, name: str) -> Option<str> {
+    for part in m.parts {
+        if part.name == name && part.filename.is_none() {
+            return .Some(part.body.clone())
+        }
+    }
+    .None
+}
+
+/// Returns a required non-file field named `name`, failing 422 when missing.
+pub fn Multipart.require_field(m: Multipart, name: str) -> str fails { HttpError } {
+    let .Some(val) = m.field(name) else {
+        fail HttpError.validation_one(["body", name.clone()], "missing", "Field required")
+    }
+    val
+}
+
+/// Returns the first uploaded file part named `name`.
+pub fn Multipart.file(m: Multipart, name: str) -> Option<MultipartPart> {
+    for part in m.parts {
+        if part.name == name && part.filename.is_some() {
+            return .Some(part.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all uploaded file parts named `name`.
+pub fn Multipart.files(m: Multipart, name: str) -> Vec<MultipartPart> {
+    let out: Vec<MultipartPart> = []
+    for part in m.parts {
+        if part.name == name && part.filename.is_some() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    for seg in content_type.split(";") {
+        let trimmed = seg.trim()
+        let eq_pos = try { trimmed.find("=")? } catch { NotFound => continue }
+        let key = ascii_lower(slice_range(trimmed, 0, eq_pos).trim())
+        if key == "boundary" {
+            let raw = unquote_param(slice_from(trimmed, eq_pos + 1).trim())
+            if !raw.is_empty() { return .Some(raw) }
+        }
+    }
+    .None
+}
+
+priv fn extract_disposition_param(header_val: str, want_key: str) -> Option<str> {
+    let want = ascii_lower(want_key)
+    for seg in header_val.split(";") {
+        let trimmed = seg.trim()
+        let eq_pos = try { trimmed.find("=")? } catch { NotFound => continue }
+        let key = ascii_lower(slice_range(trimmed, 0, eq_pos).trim())
+        if key == want {
+            return .Some(unquote_param(slice_from(trimmed, eq_pos + 1).trim()))
+        }
+    }
+    .None
+}
+
+priv fn unquote_param(raw: str) -> str {
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        slice_range(raw, 1, raw.len() - 1)
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn split_multipart_part(s: str) -> Option<(str, str)> {
+    if (try s.find("\r\n\r\n")).ok() is .Some(pos) {
+        return .Some((slice_range(s, 0, pos), slice_from(s, pos + 4)))
+    }
+    if (try s.find("\n\n")).ok() is .Some(pos) {
+        return .Some((slice_range(s, 0, pos), slice_from(s, pos + 2)))
+    }
+    .None
+}
+
+priv fn strip_leading_crlf(s: str) -> str {
+    if s.starts_with("\r\n") {
+        slice_from(s, 2)
+    } else if s.starts_with("\n") {
+        slice_from(s, 1)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_trailing_crlf(s: str) -> str {
+    if s.ends_with("\r\n") {
+        slice_range(s, 0, s.len() - 2)
+    } else if s.ends_with("\n") {
+        slice_range(s, 0, s.len() - 1)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    if s.ends_with("\r") { slice_range(s, 0, s.len() - 1) } else { s.clone() }
+}

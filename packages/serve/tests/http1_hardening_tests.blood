@@ -1,0 +1,168 @@
+/// Tests for HTTP/1.1 chunked request decoding, binary body preservation,
+/// smuggling rejection, signal shutdown helper, and native WebSocket upgrade.
+namespace plasma.serve
+
+priv layer BinaryEchoHandler: plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        plasma.Response.bytes(200, "application/octet-stream", req.raw_bytes())
+    }
+}
+
+test "http1 parses chunked request with extensions and trailers" {
+    let wire = "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Checksum: abc\r\n\r\n"
+    let raw = std.bytes.of_str(wire)
+    for split in 0..raw.len() {
+        let part: [u8] = raw[0..split]
+        assert parse_request(part, 1024) is .Incomplete
+    }
+    let .Complete { req, consumed } = parse_request(raw.view_of(), 1024) else {
+        assert false
+        return
+    }
+    assert consumed == raw.len()
+    assert req.body == "hello world"
+}
+
+test "http1 preserves non-UTF-8 binary request and response bodies" {
+    let bin: Vec<u8> = [0x00u8, 0xFFu8, 0xFEu8, 0x80u8, 0x10u8]
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("POST /bin HTTP/1.1\r\nContent-Length: 5\r\n\r\n")
+    wire.push_bytes(bin)
+    let .Complete { req, consumed } = parse_request(wire.view_of(), 1024) else {
+        assert false
+        return
+    }
+    assert consumed == wire.len()
+    assert req.body == ""
+    assert req.raw_bytes() == bin
+
+    let resp = plasma.Response.bytes(200, "application/octet-stream", bin)
+    let encoded = encode_response(resp)
+    let expected_tail: [u8] = encoded.view_range(encoded.len() - 5, encoded.len())
+    assert expected_tail == bin
+}
+
+test "http1 rejects chunked smuggling and oversized chunked requests" {
+    let bad_te = "POST /x HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"
+    assert parse_request(std.bytes.of_str(bad_te).view_of(), 1024) is .Invalid { status: 501, .. }
+
+    let dup_te = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n"
+    assert parse_request(std.bytes.of_str(dup_te).view_of(), 1024) is .Invalid { status: 400, .. }
+
+    let bad_hex = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nab\r\n0\r\n\r\n"
+    assert parse_request(std.bytes.of_str(bad_hex).view_of(), 1024) is .Invalid { status: 400, .. }
+
+    let big = "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    assert parse_request(std.bytes.of_str(big).view_of(), 4) is .Invalid { status: 413, .. }
+}
+
+test "http1 handle_connection_ws upgrades and echoes text, binary, ping, and close frames" {
+    let hs = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(hs)
+    let key: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    tx.push_bytes(plasma.WsMessage.Text("hello").encode_client(key).view_of())
+    tx.push_bytes(plasma.WsMessage.Binary([0x00u8, 0xFFu8, 0x7Fu8]).encode_client(key).view_of())
+    tx.push_bytes(plasma.WsMessage.Ping([1u8, 2u8]).encode_client(key).view_of())
+    tx.push_bytes(plasma.WsMessage.Close { code: 1000u16, reason: "bye" }.encode_client(key).view_of())
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        BinaryEchoHandler,
+        plasma.WsHandler.Echo,
+    } {
+        let listener = listen_localhost(8090)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8090), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, tx.view_of())?
+        serve_n_ws(listener, 1, ServerConfig { port: 8090 })?
+
+        let rx = std.bytes.Bytes.with_capacity(2048)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 2048)?
+        let wire = rx.view_of()
+        let sep = find_header_end(wire)
+        let .Some(end_pos) = sep else {
+            assert false
+            return
+        }
+        let head = std.text.from_utf8_slice(wire[0..end_pos])?
+        assert head.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+        assert head.contains("sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+        let cursor = end_pos + 4
+        let .Frame { frame: f1, consumed: c1 } = plasma.ws_decode_frame(wire[cursor..wire.len()], 1024, false) else {
+            assert false
+            return
+        }
+        assert f1.to_message() == .Ok(.Text("hello"))
+        cursor += c1
+
+        let .Frame { frame: f2, consumed: c2 } = plasma.ws_decode_frame(wire[cursor..wire.len()], 1024, false) else {
+            assert false
+            return
+        }
+        assert f2.to_message() == .Ok(.Binary([0x00u8, 0xFFu8, 0x7Fu8]))
+        cursor += c2
+
+        let .Frame { frame: f3, consumed: c3 } = plasma.ws_decode_frame(wire[cursor..wire.len()], 1024, false) else {
+            assert false
+            return
+        }
+        assert f3.to_message() == .Ok(.Pong([1u8, 2u8]))
+        cursor += c3
+
+        let .Frame { frame: f4, consumed: _ } = plasma.ws_decode_frame(wire[cursor..wire.len()], 1024, false) else {
+            assert false
+            return
+        }
+        assert f4.to_message() == .Ok(.Close { code: 1000u16, reason: "bye" })
+    }
+}
+
+@tag("fuzz")
+test "fuzz http1 chunked request parser never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST /fuzz HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    let len = t.pick(80)
+    for _ in 0..len {
+        raw.push_byte(t.pick(256).to_u8())
+    }
+    let outcome = parse_request(raw.view_of(), 1024)
+    assert outcome is .Complete { .. } | .Incomplete | .Invalid { .. }
+}
+
+test "http1 serve_on_signals exits cleanly when signal is injected" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sys.Signals.Test,
+        std.tasks.PoolTasks,
+        BinaryEchoHandler,
+    } {
+        let listener = listen_localhost(8091)?
+        defer std.sys.Net.close_quiet(move listener)
+        let signals = std.sys.Signals.open([.Term])?
+        std.sys.Signals.Test.inject(.Term)
+        serve_on_signals(listener, signals, ServerConfig { port: 8091, max_concurrency: 2 })
+        let _closed = try {
+            std.sys.Signals.close(move signals)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}
+
+test "ServerConfig read_timeout_ms defaults positive and 408 reason is defined" {
+    let cfg = ServerConfig {}
+    assert cfg.read_timeout_ms > 0u64
+    assert plasma.status_reason(408u16) == "Request Timeout"
+}

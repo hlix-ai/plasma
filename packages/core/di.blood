@@ -173,6 +173,7 @@ pub shareable service CurrentRequest {
     fn request_id() -> str
     fn request_method() -> Method
     fn request_path() -> str
+    fn request_ext(key: str) -> Option<str>
 }
 
 /// Provides `CurrentUser`, `CurrentSession`, and `CurrentRequest` for a single request.
@@ -208,6 +209,7 @@ pub layer RequestScope(req: Request): CurrentUser, CurrentSession, CurrentReques
     fn request_id() -> str { req.request_id.clone() }
     fn request_method() -> Method { req.method }
     fn request_path() -> str { req.path.clone() }
+    fn request_ext(key: str) -> Option<str> { req.ext(key) }
 }
 
 /// Unit-test helper providing a fixed authenticated user.
@@ -244,4 +246,5 @@ pub layer CurrentRequest.Fixed(id: str, method: Method, path: str): CurrentReque
     fn request_id() -> str { id.clone() }
     fn request_method() -> Method { method }
     fn request_path() -> str { path.clone() }
+    fn request_ext(_key: str) -> Option<str> { .None }
 }

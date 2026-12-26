@@ -97,26 +97,29 @@ provide { Greeter.Friendly, AppHandler } {
 
 | Area | What Plasma ships in v0.1 |
 | --- | --- |
-| Routing | `{param}`, `:param`, `{*wildcard}`, `static > param > wildcard` precedence, sub-routers (`include_router`), `HEAD` fallback, `405` with `Allow`, `Router.validate()` |
-| Extractors | `Path`, `Query`, `Header`, `Cookie`, `Json` (`extract`, `extract_validated`, `extract_schema`, `extract_strict`), `Form`, `RawBody` |
+| Routing | `{param}`, `:param`, `{*wildcard}`, `static > param > wildcard` precedence, sub-routers (`include_router`), `route_group`, modular `match_request`, `HEAD` fallback, `405` with `Allow`, `Router.validate()` |
+| Extractors | `Path`, `Query` (plus infallible `Context.query`), `Header`, `Cookie`, `Json` (`extract`, `extract_validated`, `extract_schema`, `extract_strict`), `Form`, binary-safe `Multipart`, `RawBody` |
+| Binary & Extensions | Exact `Vec<u8>` bodies on `Request`, `Response`, and `MultipartPart`, plus middleware `extensions` (`Request.ext`/`with_ext` and `CurrentRequest.request_ext`) |
 | Validation | Recursive JSON Schema 2020-12 checks + custom `Validate` + `Validator` helpers, FastAPI-compatible 422 JSON (`loc`, `msg`, `type`) |
 | OpenAPI & Docs | Automatic OpenAPI `3.1.0` JSON (`nullable` as `["type","null"]`, `$ref`, `securitySchemes`, `HTTPValidationError`) + `/openapi.json` + `/docs` + `/redoc` |
-| DI & Context | Native `needs` / `provide`, `Clock`, `RequestIdGen`, `TraceSink`, `Auth`, `SessionStore`, `RequestScope` (`CurrentUser`, `CurrentSession`, `CurrentRequest`) |
-| Middleware | `ErrorHandler`, `Cors`, `RequestId`, `Tracing`, `BearerAuth`, `ApiKeyAuth`, `Session`, `RateLimit` |
-| Streaming | Server-Sent Events (`SseEvent`, `SseStream`, `parse_sse_events`, `Last-Event-ID`) and chunked / NDJSON (`ChunkStream`) |
-| Transports | In-memory `TestClient`, native HTTP/1.1 TCP server (`plasma.serve`), Cloudflare Workers / Wasm `cdylib` (`plasma.workers` + `plasma.workers.wasm`) |
+| DI & Context | Native `needs` / `provide`, `Clock`, `RequestIdGen`, `TraceSink`, `Auth`, `SessionStore`, `WsHandler`, `RequestScope` (`CurrentUser`, `CurrentSession`, `CurrentRequest`) |
+| Middleware | `ErrorHandler`, `Cors`, `RequestId`, `Tracing`, `BearerAuth`, `ApiKeyAuth`, `Session`, `SecurityHeaders`, `RateLimit`, `ETag` (`304`), `Compress` (`gzip`), `StaticFiles` |
+| Streaming & WS | Server-Sent Events (`SseEvent`, `SseStream`, `parse_sse_events`, `Last-Event-ID`), chunked / NDJSON (`ChunkStream`), and pure RFC 6455 WebSockets (`ws_handshake_response`, `ws_decode_frame`, `WsHandler`) |
+| Transports | In-memory `TestClient`, native async HTTP/1.1 + WS TCP server (`plasma.serve` with chunked requests, read timeouts, signal drain), Cloudflare Workers / Wasm `cdylib` (`plasma.workers` with binary envelopes, JSPI `HostKv`, and Hibernating WebSocket DO) |
 
 ## Workspace Packages
 
 | Path | Package | Caps | Purpose |
 | --- | --- | --- | --- |
-| `packages/core` | `plasma` | `[]` | Pure core framework: HTTP, router, extractors, 422 validation, OpenAPI 3.1, services, middleware, SSE, `TestClient` |
-| `packages/serve` | `plasma.serve` | `[.Net, .Clock]` | Native HTTP/1.1 parser/encoder (incl. chunked) and TCP server over `std.sys.Net` |
-| `packages/workers` | `plasma.workers` | `[]` | Edge JSON bridge, Cloudflare Workers runtime (`runtime.mjs`, `worker.mjs`, `wrangler.jsonc`), and Node E2E tests |
-| `packages/workers/wasm` | `plasma.workers.wasm` | FFI (`plasma_*`) | Standalone `wasm32-unknown-unknown` `cdylib` edge API (~140 KiB gzipped) |
+| `packages/core` | `plasma` | `[]` | Pure core framework: HTTP (binary-safe), extensions, router (`match_request`/`route_group`), extractors, `Multipart`, 422 validation, OpenAPI 3.1, services, middleware (`ETag`, `Compress`, `RateLimit`, `SecurityHeaders`, auth/session), SSE, RFC 6455 WebSockets, `TestClient` |
+| `packages/serve` | `plasma.serve` | `[.Net, .Clock, .Scheduler, .Process]` | Native HTTP/1.1 parser/encoder (chunked requests & responses, binary bodies, keep-alive), slowloris read timeouts, signal-driven graceful drain (`serve_on_signals`), and TCP WebSocket upgrade (`serve_n_ws`/`serve_async_ws`) |
+| `packages/static` | `plasma.static` | `[.Fs]` | Safe static file serving middleware with path-traversal jail, MIME detection, ETag/304, HTTP Range/206/416, and `MemFs` offline tests |
+| `packages/workers` | `plasma.workers` | `[]` | Edge JSON/Base64 bridge, JSPI `HostKv`, Hibernating WebSocket Durable Object bridge (`runtime.mjs`), and Node E2E tests |
+| `packages/workers/wasm` | `plasma.workers.wasm` | FFI (`plasma_*`) | Standalone `wasm32-unknown-unknown` `cdylib` edge API (~155 KiB gzipped) |
 | `examples/hello-api` | `hello_api` | `[.Stdio]` | Minimal `needs`/`provide` service, path/query/JSON extractors, OpenAPI 3.1 |
 | `examples/crud-todo-openapi` | `crud_todo_openapi` | `[.Stdio]` | Full CRUD Todo API with `TodoStore`, middleware stack, `CurrentUser`, 422, OpenAPI 3.1 |
 | `examples/sse-streaming` | `sse_streaming` | `[.Stdio]` | SSE streaming with `Last-Event-ID` resume and chunked NDJSON |
+| `examples/http1-server` | `http1_server` | `[.Net, .Clock, .Scheduler, .Process, .Env, .Stdio]` | Native HTTP/1.1 + WebSocket TCP server used by the Node `llhttp` and RFC 6455 wire oracles |
 
 ## Verification
 

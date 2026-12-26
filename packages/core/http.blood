@@ -216,6 +216,13 @@ pub fn Session.remove(mut s: Session, key: str) -> Option<str> {
     .None
 }
 
+/// A single key/value entry inside a request extension bag.
+@derive(Eq, Show, std.Json)
+pub struct ExtensionEntry {
+    pub key: str,
+    pub value: str,
+}
+
 /// Plain-value HTTP request with optional request-scoped middleware attributes.
 @derive(Eq, Show, std.Json)
 pub struct Request {
@@ -223,6 +230,8 @@ pub struct Request {
     pub path: str,
     pub headers: Vec<Header> = [],
     pub body: str = "",
+    pub body_bytes: Option<Vec<u8>> = .None,
+    pub extensions: Vec<ExtensionEntry> = [],
     pub client_ip: str = "",
     pub request_id: str = "",
     pub trace_parent: str = "",
@@ -315,12 +324,67 @@ pub fn Request.with_trace_parent(move req: Request, tp: str) -> Request {
     Request { trace_parent: tp.clone(), ..req }
 }
 
-/// Plain-value HTTP response supporting buffered and chunked/SSE bodies.
+/// Returns the raw request body bytes (preserving non-UTF-8 payloads).
+pub fn Request.raw_bytes(req: Request) -> Vec<u8> {
+    match req.body_bytes {
+        .Some(b) => b.clone(),
+        .None => std.bytes.of_str(req.body),
+    }
+}
+
+/// Returns a copy of `req` with raw binary body bytes attached (clearing UTF-8 `body`).
+pub fn Request.with_bytes(move req: Request, move data: Vec<u8>) -> Request {
+    Request { body: "", body_bytes: .Some(move data), ..req }
+}
+
+/// Returns the request body as strict UTF-8 text, failing on invalid UTF-8 bytes.
+pub fn Request.body_text(req: Request) -> str fails { std.Malformed } {
+    match req.body_bytes {
+        .Some(b) => std.text.from_utf8_slice(b)?,
+        .None => req.body.clone(),
+    }
+}
+
+/// Looks up a string extension value attached by middleware.
+pub fn Request.ext(req: Request, key: str) -> Option<str> {
+    for entry in req.extensions {
+        if entry.key == key {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns a copy of `req` with extension `key` set to `value` (replacing existing matches).
+pub fn Request.with_ext(move req: Request, key: str, value: str) -> Request {
+    let kept: Vec<ExtensionEntry> = []
+    for entry in move req.extensions {
+        if entry.key != key {
+            kept.push(move entry)
+        }
+    }
+    kept.push(ExtensionEntry { key: key.clone(), value: value.clone() })
+    Request { extensions: move kept, ..req }
+}
+
+/// Returns a copy of `req` with extension `key` storing `value` encoded as JSON.
+pub fn Request.with_ext_json<T: std.Json>(move req: Request, key: str, value: T) -> Request {
+    req.with_ext(key, std.json.encode(value))
+}
+
+/// Decodes a JSON-encoded extension value for `key`, if present and valid.
+pub fn Request.ext_json<T: std.Json>(req: Request, key: str) -> Option<T> {
+    let raw = req.ext(key)?
+    (try std.json.decode<T>(raw)).ok()
+}
+
+/// Plain-value HTTP response supporting buffered, binary, and chunked/SSE bodies.
 @derive(Eq, Show, std.Json)
 pub struct Response {
     pub status: u16,
     pub headers: Vec<Header> = [],
     pub body: str = "",
+    pub body_bytes: Option<Vec<u8>> = .None,
     pub chunks: Vec<str> = [],
     pub is_stream: bool = false,
 }
@@ -366,13 +430,39 @@ pub fn Response.json_raw(status: u16, raw_json: str) -> Response {
     }
 }
 
-/// Builds a binary response with `content_type` (lossy UTF-8 storage for plain-value transport).
+/// Builds a binary-safe response preserving exact raw bytes with `content_type`.
 pub fn Response.bytes(status: u16, content_type: str, data: [u8]) -> Response {
+    let copied: Vec<u8> = []
+    for b in data {
+        copied.push(b)
+    }
     Response {
         status,
         headers: [Header { name: "content-type", value: content_type.clone() }],
-        body: std.text.from_utf8_lossy(data),
+        body: "",
+        body_bytes: .Some(move copied),
     }
+}
+
+/// Returns the raw response body bytes (preserving exact non-UTF-8 payloads).
+pub fn Response.raw_bytes(r: Response) -> Vec<u8> {
+    match r.body_bytes {
+        .Some(b) => b.clone(),
+        .None => std.bytes.of_str(r.body),
+    }
+}
+
+/// Returns the byte length of the buffered response body.
+pub fn Response.body_len(r: Response) -> u64 {
+    match r.body_bytes {
+        .Some(b) => b.len(),
+        .None => r.body.len(),
+    }
+}
+
+/// Replaces the response body with exact raw bytes (clearing UTF-8 `body`).
+pub fn Response.with_bytes(move r: Response, move data: Vec<u8>) -> Response {
+    Response { body: "", body_bytes: .Some(move data), ..r }
 }
 
 /// Builds an empty response with `status`.
@@ -465,6 +555,7 @@ pub fn Response.content_type(r: Response) -> Option<str> {
 pub fn status_reason(status: u16) -> str {
     match status {
         100 => "Continue",
+        101 => "Switching Protocols",
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
@@ -482,10 +573,12 @@ pub fn status_reason(status: u16) -> str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         406 => "Not Acceptable",
+        408 => "Request Timeout",
         409 => "Conflict",
         412 => "Precondition Failed",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
         422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
@@ -568,6 +661,25 @@ priv fn parse_query_pairs(raw: str) -> Vec<(str, str)> fails { std.Malformed } {
         } }
         let k = percent_decode_form(slice_range(part, 0, eq_pos))?
         let v = percent_decode_form(slice_from(part, eq_pos + 1))?
+        pairs.push((k, v))
+    }
+    pairs
+}
+
+priv fn parse_query_pairs_lossy(raw: str) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    if raw.is_empty() { return pairs }
+    for part in raw.split("&") {
+        if part.is_empty() { continue }
+        let eq_pos = try { part.find("=")? } catch { NotFound => {
+            let k = (try percent_decode_form(part)).ok() ?? part.clone()
+            pairs.push((k, ""))
+            continue
+        } }
+        let raw_k = slice_range(part, 0, eq_pos)
+        let raw_v = slice_from(part, eq_pos + 1)
+        let k = (try percent_decode_form(raw_k)).ok() ?? raw_k
+        let v = (try percent_decode_form(raw_v)).ok() ?? raw_v
         pairs.push((k, v))
     }
     pairs

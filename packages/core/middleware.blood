@@ -504,3 +504,202 @@ pub layer Handler.RateLimit(config: RateLimitConfig): Handler needs { Handler, C
             .with_header("x-ratelimit-reset", "${decision.reset_secs}")
     }
 }
+
+/// Computes an RFC 9110 ETag from `bytes` using BLAKE3 (first 16 bytes, 32 lowercase hex chars).
+pub fn compute_etag(bytes: [u8], weak: bool) -> str {
+    let digest = std.hash.blake3(bytes)
+    let out = std.bytes.Bytes.with_capacity(40)
+    if weak {
+        out.push_str("W/")
+    }
+    out.push_byte('"')
+    for i in 0..16 {
+        let b = digest[i]
+        out.push_hex(b.to_u64(), 2, .Lower)
+    }
+    out.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn strip_weak_prefix(tag: str) -> str {
+    let t = tag.trim()
+    if t.starts_with("W/") || t.starts_with("w/") {
+        slice_from(t, 2).trim()
+    } else {
+        t
+    }
+}
+
+/// Evaluates RFC 9110 weak comparison for `If-None-Match` against `etag`.
+pub fn etag_matches(if_none_match: str, etag: str) -> bool {
+    let target = strip_weak_prefix(etag)
+    if target.is_empty() { return false }
+    for part in if_none_match.split(",") {
+        let candidate = part.trim()
+        if candidate == "*" { return true }
+        if strip_weak_prefix(candidate) == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Configuration for `Handler.ETag`.
+@derive(Copy, Eq, Show)
+pub struct ETagConfig {
+    pub weak: bool = true,
+}
+
+priv fn is_304_preserved_header(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == "etag"
+        || low == "cache-control"
+        || low == "vary"
+        || low == "expires"
+        || low == "date"
+        || low == "content-location"
+        || low == "x-request-id"
+        || low.starts_with("access-control-")
+        || low.starts_with("x-ratelimit-")
+}
+
+/// Computes ETags on `GET`/`HEAD` `200` non-streaming responses and serves `304 Not Modified`
+/// when `If-None-Match` matches.
+pub layer Handler.ETag(config: ETagConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        let resp = Handler.handle(req)
+        if (req.method != .GET && req.method != .HEAD) || resp.status != 200u16 || resp.is_stream {
+            return resp
+        }
+        let etag = match resp.header("etag") {
+            .Some(existing) if !existing.trim().is_empty() => existing.trim(),
+            _ => {
+                let raw = resp.raw_bytes()
+                let tag = compute_etag(raw, config.weak)
+                resp = resp.with_header("etag", tag)
+                tag
+            },
+        }
+        if req.header("if-none-match") is .Some(inm) {
+            if etag_matches(inm, etag) {
+                let not_mod = Response.empty(304)
+                for h in resp.headers {
+                    if is_304_preserved_header(h.name) {
+                        not_mod = not_mod.with_added_header(h.name, h.value)
+                    }
+                }
+                return not_mod
+            }
+        }
+        resp
+    }
+}
+
+/// Configuration for `Handler.Compress`.
+@derive(Copy, Eq, Show)
+pub struct CompressConfig {
+    pub min_bytes: u64 = 256,
+    pub level: u8 = 6,
+}
+
+priv fn accepts_gzip(accept_encoding: str) -> bool {
+    for part in accept_encoding.split(",") {
+        let segs = part.trim().split(";")
+        if segs.is_empty() { continue }
+        let enc = ascii_lower(segs[0].trim())
+        if enc != "gzip" && enc != "*" { continue }
+        let allowed = true
+        for i in 1..segs.len() {
+            let param = ascii_lower(segs[i].trim())
+            if param.starts_with("q=") {
+                let q = slice_from(param, 2).trim()
+                if q == "0" || q == "0.0" || q == "0.00" || q == "0.000" {
+                    allowed = false
+                }
+            }
+        }
+        if enc == "gzip" {
+            return allowed
+        }
+        if enc == "*" && allowed {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_precompressed_content_type(ct: str) -> bool {
+    let low = ascii_lower(ct)
+    low.starts_with("image/")
+        || low.starts_with("video/")
+        || low.starts_with("audio/")
+        || low.starts_with("application/gzip")
+        || low.starts_with("application/zip")
+        || low.starts_with("application/wasm")
+        || low.starts_with("font/woff2")
+}
+
+priv fn append_vary(move resp: Response, token: str) -> Response {
+    let want = ascii_lower(token)
+    match resp.header("vary") {
+        .Some(existing) => {
+            for part in existing.split(",") {
+                if ascii_lower(part.trim()) == want {
+                    return resp
+                }
+            }
+            resp.with_header("vary", "$existing, $token")
+        },
+        .None => resp.with_header("vary", token),
+    }
+}
+
+priv fn weaken_etag_if_strong(move resp: Response) -> Response {
+    match resp.header("etag") {
+        .Some(tag) => {
+            let trimmed = tag.trim()
+            if !trimmed.starts_with("W/") && !trimmed.starts_with("w/") && trimmed.starts_with("\"") {
+                resp.with_header("etag", "W/$trimmed")
+            } else {
+                resp
+            }
+        },
+        .None => resp,
+    }
+}
+
+/// Compresses eligible buffered responses with gzip when `Accept-Encoding` allows it.
+/// Pure `caps: []` using `std.compress.gzip`.
+pub layer Handler.Compress(config: CompressConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        let resp = Handler.handle(req)
+        if resp.is_stream || resp.status == 101u16 || resp.status == 204u16 || resp.status == 304u16 {
+            return resp
+        }
+        if resp.header("content-encoding").is_some() {
+            return resp
+        }
+        let .Some(ae) = req.header("accept-encoding") else {
+            return resp
+        }
+        if !accepts_gzip(ae) {
+            return resp
+        }
+        let ct = resp.content_type() ?? ""
+        if !ct.is_empty() && is_precompressed_content_type(ct) {
+            return resp
+        }
+        let raw = resp.raw_bytes()
+        if raw.len() < config.min_bytes {
+            return resp
+        }
+        let compressed = std.compress.gzip.compress_level(raw, config.level)
+        if compressed.len() >= raw.len() {
+            return resp
+        }
+        let out = resp.with_bytes(move compressed)
+            .with_header("content-encoding", "gzip")
+        let out2 = append_vary(move out, "Accept-Encoding")
+        weaken_etag_if_strong(move out2)
+    }
+}

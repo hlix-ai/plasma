@@ -1,0 +1,339 @@
+/// Safe static file serving for Plasma with strict path-traversal jail, MIME detection,
+/// ETag/304 conditional requests, HTTP Range/206 partial content, and `std.sys.MemFs` testability.
+namespace plasma.static
+
+/// Configuration for `Handler.StaticFiles` and `serve_file`.
+@derive(Eq, Show)
+pub struct StaticConfig {
+    pub root_dir: str,
+    pub url_prefix: str = "/",
+    pub index_file: Option<str> = .Some("index.html"),
+    pub cache_control: str = "public, max-age=3600",
+    pub max_file_bytes: u64 = 16_777_216,
+    pub enable_etag: bool = true,
+    pub enable_range: bool = true,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn slice_range(s: str, start: u64, end: u64) -> str {
+    let lo = if start > s.len() { s.len() } else { start }
+    let hi = if end > s.len() { s.len() } else { end }
+    if lo >= hi { return "" }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push_byte(s.byte(i))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn normalize_root(root: str) -> str {
+    let r = root.clone()
+    while r.len() > 1 && r.ends_with("/") {
+        r = slice_range(r, 0, r.len() - 1)
+    }
+    if r.is_empty() { "/" } else { r }
+}
+
+priv fn normalize_prefix(prefix: str) -> str {
+    let p = if prefix.is_empty() { "/" } else if prefix.starts_with("/") { prefix.clone() } else { "/$prefix" }
+    while p.len() > 1 && p.ends_with("/") {
+        p = slice_range(p, 0, p.len() - 1)
+    }
+    p
+}
+
+priv fn has_bad_path_char(seg: str) -> bool {
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == '\\' || b == ':' || b == '/' {
+            return true
+        }
+    }
+    false
+}
+
+/// Safely resolves a URL-relative path inside `root`, returning `.None` for any traversal,
+/// NUL byte, backslash, control char, colon, or malformed percent-encoding attempt.
+pub fn resolve_safe_path(root: str, rel_url_path: str) -> Option<str> {
+    if rel_url_path.contains("\\") || rel_url_path.contains(":") {
+        return .None
+    }
+    for i in 0..rel_url_path.len() {
+        let b = rel_url_path.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .None
+        }
+    }
+    let clean_root = normalize_root(root)
+    let raw = if rel_url_path.starts_with("/") {
+        slice_range(rel_url_path, 1, rel_url_path.len())
+    } else {
+        rel_url_path.clone()
+    }
+    if raw.is_empty() {
+        return .Some(clean_root)
+    }
+    let safe_segs: Vec<str> = []
+    for raw_seg in raw.split("/") {
+        if raw_seg.is_empty() { continue }
+        let decoded = ""
+        let ok = try {
+            std.enc.push_percent_decode(mut decoded, raw_seg)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if !ok { return .None }
+        if decoded.is_empty() || decoded == "." || decoded == ".." {
+            return .None
+        }
+        if has_bad_path_char(decoded) {
+            return .None
+        }
+        safe_segs.push(decoded)
+    }
+    if safe_segs.is_empty() {
+        return .Some(clean_root)
+    }
+    let joined = std.text.join(safe_segs, "/")
+    if clean_root == "/" {
+        .Some("/$joined")
+    } else {
+        .Some("$clean_root/$joined")
+    }
+}
+
+/// Returns a MIME `Content-Type` header value based on file extension.
+pub fn mime_type_for_path(path: str) -> str {
+    let low = ascii_lower(path)
+    if low.ends_with(".html") || low.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if low.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if low.ends_with(".js") || low.ends_with(".mjs") {
+        "text/javascript; charset=utf-8"
+    } else if low.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if low.ends_with(".txt") || low.ends_with(".md") || low.ends_with(".log") {
+        "text/plain; charset=utf-8"
+    } else if low.ends_with(".svg") {
+        "image/svg+xml"
+    } else if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if low.ends_with(".gif") {
+        "image/gif"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".ico") {
+        "image/x-icon"
+    } else if low.ends_with(".wasm") {
+        "application/wasm"
+    } else if low.ends_with(".woff2") {
+        "font/woff2"
+    } else if low.ends_with(".woff") {
+        "font/woff"
+    } else if low.ends_with(".pdf") {
+        "application/pdf"
+    } else if low.ends_with(".xml") {
+        "application/xml; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+@derive(Copy)
+priv enum RangeOutcome {
+    Slice { start: u64, end_incl: u64 },
+    Unsatisfiable,
+    Ignore,
+}
+
+priv fn parse_byte_range(header_val: str, total_len: u64) -> RangeOutcome {
+    let trimmed = header_val.trim()
+    if !ascii_lower(trimmed).starts_with("bytes=") {
+        return .Ignore
+    }
+    let spec = slice_range(trimmed, 6, trimmed.len()).trim()
+    if spec.contains(",") || spec.is_empty() {
+        return .Ignore
+    }
+    let dash = try { spec.find("-")? } catch { NotFound => return .Unsatisfiable }
+    let left = slice_range(spec, 0, dash).trim()
+    let right = slice_range(spec, dash + 1, spec.len()).trim()
+    if total_len == 0 {
+        return .Unsatisfiable
+    }
+    if left.is_empty() && right.is_empty() {
+        return .Unsatisfiable
+    }
+    if left.is_empty() {
+        let suffix = (try std.num.parse_u64(right)).ok() ?? 0u64
+        if suffix == 0 { return .Unsatisfiable }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return .Slice { start, end_incl: total_len - 1 }
+    }
+    let .Some(start) = (try std.num.parse_u64(left)).ok() else {
+        return .Unsatisfiable
+    }
+    if start >= total_len {
+        return .Unsatisfiable
+    }
+    if right.is_empty() {
+        return .Slice { start, end_incl: total_len - 1 }
+    }
+    let .Some(raw_end) = (try std.num.parse_u64(right)).ok() else {
+        return .Unsatisfiable
+    }
+    if raw_end < start {
+        return .Unsatisfiable
+    }
+    let end_incl = if raw_end >= total_len { total_len - 1 } else { raw_end }
+    .Slice { start, end_incl }
+}
+
+priv fn strip_url_prefix(req_path: str, prefix: str) -> Option<str> {
+    let norm_p = normalize_prefix(prefix)
+    if norm_p == "/" {
+        return .Some(req_path.clone())
+    }
+    if req_path == norm_p {
+        return .Some("/")
+    }
+    if req_path.starts_with("$norm_p/") {
+        return .Some(slice_range(req_path, norm_p.len(), req_path.len()))
+    }
+    .None
+}
+
+/// Attempts to serve a static file matching `req` from `config.root_dir`.
+/// Returns `.None` when the path does not match `url_prefix`, the method is not `GET`/`HEAD`,
+/// or no safe regular file exists at that path.
+pub fn serve_file(req: plasma.Request, config: StaticConfig) -> Option<plasma.Response>
+    needs { std.sys.Fs } {
+    if req.method != .GET && req.method != .HEAD {
+        return .None
+    }
+    let rel = strip_url_prefix(req.path_only(), config.url_prefix)?
+    let .Some(candidate) = resolve_safe_path(config.root_dir, rel) else {
+        return .Some(plasma.HttpError.bad_request("invalid static path").to_response())
+    }
+    let st = (try std.sys.Fs.stat(candidate)).ok()?
+    let resolved_path = match st.kind {
+        .File => candidate,
+        .Dir => {
+            let .Some(index_name) = config.index_file.clone() else {
+                return .None
+            }
+            let .Some(idx_path) = resolve_safe_path(candidate, index_name) else {
+                return .None
+            }
+            let idx_st = (try std.sys.Fs.stat(idx_path)).ok()?
+            if !(idx_st.kind is .File) {
+                return .None
+            }
+            idx_path
+        },
+        .Symlink | .Other => return .None,
+    }
+    let file_stat = (try std.sys.Fs.stat(resolved_path)).ok()?
+    if file_stat.len > config.max_file_bytes {
+        return .Some(plasma.HttpError.payload_too_large("static file exceeds max_file_bytes").to_response())
+    }
+    let bytes = (try std.sys.Fs.read(resolved_path)).ok()?
+    let total_len = bytes.len()
+    let mime = mime_type_for_path(resolved_path)
+
+    let etag_opt: Option<str> = if config.enable_etag {
+        .Some(plasma.compute_etag(bytes, false))
+    } else {
+        .None
+    }
+
+    if etag_opt is .Some(tag) {
+        if req.header("if-none-match") is .Some(inm) {
+            if plasma.etag_matches(inm, tag) {
+                let not_mod = plasma.Response.empty(304)
+                    .with_header("etag", tag)
+                if !config.cache_control.is_empty() {
+                    not_mod = not_mod.with_header("cache-control", config.cache_control)
+                }
+                return .Some(not_mod)
+            }
+        }
+    }
+
+    if config.enable_range {
+        if req.header("range") is .Some(range_hdr) {
+            match parse_byte_range(range_hdr, total_len) {
+                .Unsatisfiable => {
+                    return .Some(
+                        plasma.HttpError.custom(416, "range_not_satisfiable", "requested range not satisfiable")
+                            .to_response()
+                            .with_header("content-range", "bytes */$total_len")
+                    )
+                },
+                .Slice { start, end_incl } => {
+                    let slice_vec: Vec<u8> = []
+                    for i in start..(end_incl + 1) {
+                        slice_vec.push(bytes[i])
+                    }
+                    let slice_len = slice_vec.len()
+                    let resp = plasma.Response.bytes(206, mime, slice_vec)
+                        .with_header("accept-ranges", "bytes")
+                        .with_header("content-range", "bytes $start-$end_incl/$total_len")
+                        .with_header("content-length", "$slice_len")
+                    if !config.cache_control.is_empty() {
+                        resp = resp.with_header("cache-control", config.cache_control)
+                    }
+                    if etag_opt is .Some(tag) {
+                        resp = resp.with_header("etag", tag)
+                    }
+                    if req.method == .HEAD {
+                        resp = plasma.Response { body: "", body_bytes: .None, ..resp }
+                    }
+                    return .Some(resp)
+                },
+                .Ignore => {},
+            }
+        }
+    }
+
+    let resp = plasma.Response.bytes(200, mime, bytes)
+        .with_header("accept-ranges", "bytes")
+        .with_header("content-length", "$total_len")
+    if !config.cache_control.is_empty() {
+        resp = resp.with_header("cache-control", config.cache_control)
+    }
+    if etag_opt is .Some(tag) {
+        resp = resp.with_header("etag", tag)
+    }
+    if req.method == .HEAD {
+        resp = plasma.Response { body: "", body_bytes: .None, ..resp }
+    }
+    .Some(resp)
+}
+
+/// Django-style middleware layer serving static files from `config.root_dir` and falling through
+/// to the wrapped `plasma.Handler` when no static file matches.
+pub layer Handler.StaticFiles(config: StaticConfig): plasma.Handler needs { plasma.Handler, std.sys.Fs } {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        match serve_file(req, config) {
+            .Some(resp) => resp,
+            .None => plasma.Handler.handle(req),
+        }
+    }
+}

@@ -1,4 +1,5 @@
-/// WebAssembly exports and demo edge Plasma API for Cloudflare Workers.
+/// WebAssembly exports and demo edge Plasma API for Cloudflare Workers
+/// (binary bodies, JSPI async KV bindings, and Hibernating WebSockets).
 namespace plasma.workers.wasm
 
 /// Host functions implemented by the Cloudflare Workers JS runtime.
@@ -6,6 +7,8 @@ pub shareable extern service Js {
     fn emit_response(data: [u8]) = "plasma_emit_response";
     fn emit_chunk(data: [u8]) = "plasma_emit_chunk";
     fn now_ms() -> u64 = "plasma_now_ms";
+    fn kv_get_len(key: [u8]) -> i32 = "plasma_kv_get_len";
+    fn kv_get_take(mut dst: [u8]) = "plasma_kv_get_take";
 }
 
 /// Adapts `Js` host callbacks to `plasma.workers.EdgeSink`.
@@ -22,6 +25,18 @@ priv layer JsEdgeSink: plasma.workers.EdgeSink needs { Js } {
 priv layer JsClock: plasma.Clock needs { Js } {
     fn now_ms() -> u64 {
         Js.now_ms()
+    }
+}
+
+/// Adapts async JSPI `Js.kv_get_len`/`Js.kv_get_take` to `plasma.workers.HostKv`.
+priv layer JsHostKv: plasma.workers.HostKv needs { Js } {
+    fn get(key: str) -> Option<str> {
+        let len = Js.kv_get_len(std.bytes.of_str(key))
+        if len < 0i32 { return .None }
+        if len == 0i32 { return .Some("") }
+        let buf = std.bytes.Bytes.zeroed(len.to_u64())
+        Js.kv_get_take(mut buf.slice_mut(0, len.to_u64()))
+        (try buf.into_str()).ok()
     }
 }
 
@@ -93,6 +108,21 @@ impl plasma.Schema for QueryEchoOut {
     }
 }
 
+@derive(Eq, Show, std.Json)
+priv struct KvValueOut {
+    key: str,
+    value: str,
+}
+
+impl plasma.Schema for KvValueOut {
+    fn schema_name() -> str { "KvValueOut" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("KvValueOut")
+            .required_field("key", plasma.JsonSchema.string())
+            .required_field("value", plasma.JsonSchema.string())
+    }
+}
+
 priv fn edge_router() -> plasma.Router {
     plasma.Router.new()
         .with_info("Plasma Edge API", "0.1.0", "Blood-native Plasma API running on Cloudflare Workers (Wasm).")
@@ -133,9 +163,23 @@ priv fn edge_router() -> plasma.Router {
                 .response_typed<QueryEchoOut>(200, "Decoded query pairs")
                 .validation_error_response()
         )
+        .route(
+            plasma.Route.post("echo_bytes", "/echo-bytes")
+                .summary("Echo exact raw binary bytes")
+                .tag("edge")
+                .response_schema(200, "application/octet-stream", plasma.JsonSchema.string(), "Raw binary echo")
+        )
+        .route(
+            plasma.Route.get("kv_get", "/kv/{key}")
+                .summary("Fetch value from async JSPI host KV binding")
+                .tag("edge")
+                .path_param("key", plasma.JsonSchema.string(), "KV key")
+                .response_typed<KvValueOut>(200, "KV entry")
+                .error_response(404, "Key not found")
+        )
 }
 
-priv layer EdgeAppHandler: plasma.Handler {
+priv layer EdgeAppHandler: plasma.Handler needs { plasma.workers.HostKv } {
     fn handle(req: plasma.Request) -> plasma.Response {
         let router = edge_router()
         provide { plasma.RequestScope(req) } {
@@ -177,6 +221,18 @@ priv layer EdgeAppHandler: plasma.Handler {
                             }
                             plasma.Response.json(200, QueryEchoOut { pairs: move out })
                         },
+                        "echo_bytes" => {
+                            let data = plasma.RawBody.bytes(ctx)
+                            let ct = ctx.req.header("content-type") ?? "application/octet-stream"
+                            plasma.Response.bytes(200, ct, data)
+                        },
+                        "kv_get" => {
+                            let key = plasma.Path.str(ctx, "key")?
+                            match plasma.workers.HostKv.get(key) {
+                                .Some(value) => plasma.Response.json(200, KvValueOut { key, value }),
+                                .None => plasma.Response.not_found("kv key not found: $key"),
+                            }
+                        },
                         _ => plasma.Response.not_found("unknown route"),
                     }
                 }
@@ -192,10 +248,10 @@ priv fn make_demo_tokens() -> (Map<str, plasma.Principal>, Map<str, plasma.Princ
     (bearer, keys)
 }
 
-priv fn dispatch_edge_json(req_json: str) -> u16 needs { plasma.workers.EdgeSink, plasma.Clock } {
+priv fn dispatch_edge_json(req_json: str) -> u16 needs { plasma.workers.EdgeSink, plasma.workers.HostKv, plasma.Clock } {
     let (bearer, keys) = make_demo_tokens()
     let auth_cfg = plasma.BearerAuthConfig {
-        public_paths: ["/health", "/events", "/echo-query", "/items/*", "/openapi.json", "/docs", "/redoc"],
+        public_paths: ["/health", "/events", "/echo-query", "/echo-bytes", "/kv/*", "/items/*", "/openapi.json", "/docs", "/redoc"],
     }
     let cors_cfg = plasma.CorsConfig {}
     let req_id_cfg = plasma.RequestIdConfig {}
@@ -219,17 +275,18 @@ priv fn dispatch_edge_json(req_json: str) -> u16 needs { plasma.workers.EdgeSink
 pub fn probe() -> u32 {
     let spec_len = edge_router().openapi_json().len()
     let req_json = std.json.encode(plasma.Request.new(.GET, "/health"))
-    provide { plasma.workers.EdgeSink.Memory, plasma.Clock.Fixed(1000) } {
+    let kv: Map<str, str> = Map.new()
+    provide { plasma.workers.EdgeSink.Memory, plasma.workers.HostKv.Memory(kv), plasma.Clock.Fixed(1000) } {
         let status = dispatch_edge_json(req_json)
         if status == 200u16 { spec_len.to_u32() } else { 0u32 }
     }
 }
 
-/// Dispatches a UTF-8 JSON `plasma.Request` through the Plasma edge handler stack.
+/// Dispatches a UTF-8 JSON `RequestEnvelope` through the Plasma edge handler stack.
 @export("plasma_handle")
 pub fn handle_request(req_bytes: [u8]) -> u32 needs { Js } {
     let raw: Result<str, std.Malformed> = try { std.text.from_utf8_slice(req_bytes)? }
-    provide { JsEdgeSink, JsClock } {
+    provide { JsEdgeSink, JsHostKv, JsClock } {
         match move raw {
             .Ok(text) => dispatch_edge_json(text).to_u32(),
             .Err(_) => {
@@ -237,6 +294,30 @@ pub fn handle_request(req_bytes: [u8]) -> u32 needs { Js } {
                     status: 400,
                     headers: [plasma.Header { name: "content-type", value: "application/json" }],
                     body: r#"{"error":{"code":"bad_request","message":"request is not valid UTF-8","status":400}}"#,
+                }
+                plasma.workers.EdgeSink.emit_response(std.json.encode(env))
+                400u32
+            },
+        }
+    }
+}
+
+/// Dispatches a JSON `WsEventEnvelope` for Cloudflare Workers Hibernating WebSockets.
+@export("plasma_ws_event")
+pub fn handle_ws_event(event_bytes: [u8]) -> u32 needs { Js } {
+    let raw: Result<str, std.Malformed> = try { std.text.from_utf8_slice(event_bytes)? }
+    provide { JsEdgeSink, plasma.WsHandler.Echo } {
+        match move raw {
+            .Ok(text) => {
+                let out = plasma.workers.handle_ws_event_json(text)
+                plasma.workers.EdgeSink.emit_response(out)
+                200u32
+            },
+            .Err(_) => {
+                let env = plasma.workers.WsActionsEnvelope {
+                    accepted: false,
+                    status: 400,
+                    error: .Some("ws event is not valid UTF-8"),
                 }
                 plasma.workers.EdgeSink.emit_response(std.json.encode(env))
                 400u32

@@ -7,12 +7,14 @@ Plasma is designed around Blood's core strengths: compile-time ownership with ze
 ```mermaid
 flowchart LR
     Core["packages/core (plasma)\ncaps: []"]
-    Serve["packages/serve (plasma.serve)\ncaps: [.Net, .Clock]"]
+    Serve["packages/serve (plasma.serve)\ncaps: [.Net, .Clock, .Scheduler, .Process]"]
+    Static["packages/static (plasma.static)\ncaps: [.Fs]"]
     Workers["packages/workers (plasma.workers)\ncaps: []"]
     Wasm["packages/workers/wasm\nwasm32-unknown-unknown cdylib"]
     Tests["TestClient\nin-memory, 0 sockets"]
 
     Core --> Serve
+    Core --> Static
     Core --> Workers
     Workers --> Wasm
     Core --> Tests

@@ -51,6 +51,8 @@ pub fn parse_request(raw: [u8], max_bytes: u64) -> ParseOutcome {
     let headers: Vec<plasma.Header> = []
     let seen_content_length: Option<u64> = .None
     let has_transfer_encoding = false
+    let is_chunked = false
+    let unsupported_te = false
     for i in 1..lines.len() {
         let line = lines[i]
         if line.is_empty() { continue }
@@ -65,6 +67,25 @@ pub fn parse_request(raw: [u8], max_bytes: u64) -> ParseOutcome {
         let low = ascii_lower(name)
         if low == "transfer-encoding" {
             has_transfer_encoding = true
+            let te_low = ascii_lower(value)
+            let parts = te_low.split(",")
+            let valid_any = false
+            for p in parts {
+                let tok = p.trim()
+                if tok.is_empty() { continue }
+                valid_any = true
+                if tok == "chunked" {
+                    if is_chunked {
+                        return .Invalid { status: 400, message: "duplicate chunked transfer-encoding" }
+                    }
+                    is_chunked = true
+                } else {
+                    unsupported_te = true
+                }
+            }
+            if !valid_any {
+                return .Invalid { status: 400, message: "empty Transfer-Encoding header" }
+            }
         }
         if low == "content-length" {
             let parsed_len = try { std.num.parse_u64(value)? } catch {
@@ -86,24 +107,155 @@ pub fn parse_request(raw: [u8], max_bytes: u64) -> ParseOutcome {
     if has_transfer_encoding && seen_content_length.is_some() {
         return .Invalid { status: 400, message: "cannot combine Transfer-Encoding and Content-Length" }
     }
+    if has_transfer_encoding {
+        if unsupported_te || !is_chunked {
+            return .Invalid { status: 501, message: "unsupported Transfer-Encoding" }
+        }
+        return match decode_chunked_body(raw, body_start, max_bytes) {
+            .Complete { bytes, consumed } => {
+                let req = build_request_from_bytes(method, path, move headers, bytes)
+                .Complete { req, consumed }
+            },
+            .Incomplete => .Incomplete,
+            .Invalid { status, message } => .Invalid { status, message },
+        }
+    }
     let content_length = seen_content_length ?? 0u64
 
     let avail = if raw.len() >= body_start { raw.len() - body_start } else { 0u64 }
     if avail < content_length {
         return .Incomplete
     }
-    let body = if content_length == 0 {
-        ""
+    let req = if content_length == 0 {
+        plasma.Request { method, path, headers: move headers, body: "" }
     } else {
         let body_slice: [u8] = raw[body_start..(body_start + content_length)]
-        try { std.text.from_utf8_slice(body_slice)? } catch {
-            std.Malformed { .. } => return .Invalid { status: 400, message: "request body is not valid UTF-8" },
-        }
+        build_request_from_bytes(method, path, move headers, body_slice)
     }
     .Complete {
-        req: plasma.Request { method, path, headers: move headers, body },
+        req,
         consumed: body_start + content_length,
     }
+}
+
+priv fn build_request_from_bytes(method: plasma.Method, path: str, move headers: Vec<plasma.Header>, data: [u8]) -> plasma.Request {
+    if data.is_empty() {
+        return plasma.Request { method, path: path.clone(), headers: move headers, body: "" }
+    }
+    match try { std.text.from_utf8_slice(data)? } {
+        .Ok(text) => plasma.Request { method, path: path.clone(), headers: move headers, body: text },
+        .Err(_) => {
+            let copied: Vec<u8> = []
+            for b in data {
+                copied.push(b)
+            }
+            plasma.Request { method, path: path.clone(), headers: move headers, body: "", body_bytes: .Some(move copied) }
+        },
+    }
+}
+
+priv enum ChunkDecode {
+    Complete { bytes: Vec<u8>, consumed: u64 },
+    Incomplete,
+    Invalid { status: u16, message: str },
+}
+
+priv fn find_crlf(raw: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1 < raw.len() {
+        if raw[i] == '\r' && raw[i + 1] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_chunk_size_line(line: [u8]) -> Option<u64> {
+    if line.is_empty() { return .None }
+    let end = line.len()
+    for i in 0..line.len() {
+        if line[i] == ';' {
+            end = i
+            break
+        }
+    }
+    let hex_start: u64 = 0
+    while hex_start < end && (line[hex_start] == ' ' || line[hex_start] == '\t') {
+        hex_start += 1
+    }
+    let hex_end = end
+    while hex_end > hex_start && (line[hex_end - 1] == ' ' || line[hex_end - 1] == '\t') {
+        hex_end -= 1
+    }
+    if hex_start >= hex_end { return .None }
+    let value: u64 = 0
+    for i in hex_start..hex_end {
+        let b = line[i]
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            10u64 + (b - 'a').to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            10u64 + (b - 'A').to_u64()
+        } else {
+            return .None
+        }
+        if value > (0xFFFF_FFFF_FFFF_FFFFu64 >> 4) {
+            return .None
+        }
+        value = (value << 4) | digit
+    }
+    .Some(value)
+}
+
+priv fn decode_chunked_body(raw: [u8], start: u64, max_bytes: u64) -> ChunkDecode {
+    let out: Vec<u8> = []
+    let pos = start
+    while true {
+        let line_end = match find_crlf(raw, pos) {
+            .Some(idx) => idx,
+            .None => return .Incomplete,
+        }
+        if line_end - pos > 16_384u64 {
+            return .Invalid { status: 400, message: "chunk size line too long" }
+        }
+        let size_line: [u8] = raw[pos..line_end]
+        let .Some(chunk_len) = parse_chunk_size_line(size_line) else {
+            return .Invalid { status: 400, message: "malformed chunk size" }
+        }
+        pos = line_end + 2
+        if chunk_len == 0u64 {
+            while true {
+                let trailer_end = match find_crlf(raw, pos) {
+                    .Some(idx) => idx,
+                    .None => return .Incomplete,
+                }
+                if trailer_end == pos {
+                    return .Complete { bytes: move out, consumed: trailer_end + 2 }
+                }
+                if trailer_end - pos > 16_384u64 {
+                    return .Invalid { status: 431, message: "chunk trailer line too large" }
+                }
+                pos = trailer_end + 2
+            }
+        }
+        if chunk_len > max_bytes || out.len() > max_bytes - chunk_len {
+            return .Invalid { status: 413, message: "chunked request body exceeds max_request_bytes" }
+        }
+        if pos > raw.len() || raw.len() - pos < chunk_len + 2 {
+            return .Incomplete
+        }
+        let data_end = pos + chunk_len
+        if raw[data_end] != '\r' || raw[data_end + 1] != '\n' {
+            return .Invalid { status: 400, message: "missing CRLF after chunk payload" }
+        }
+        for i in pos..data_end {
+            out.push(raw[i])
+        }
+        pos = data_end + 2
+    }
+    .Incomplete
 }
 
 /// Determines whether a parsed HTTP/1.x request permits persistent keep-alive per RFC 9112 §9.3.
@@ -174,7 +326,7 @@ pub fn encode_response_with_keep_alive(resp: plasma.Response, keep_alive: bool) 
     }
 
     let conn_hdr = if keep_alive { "connection: keep-alive\r\n" } else { "connection: close\r\n" }
-    let is_null_body = resp.status == 204u16 || resp.status == 304u16
+    let is_null_body = resp.status == 101u16 || resp.status == 204u16 || resp.status == 304u16
     if is_null_body {
         if !has_connection {
             out.push_str(conn_hdr)
@@ -207,16 +359,17 @@ pub fn encode_response_with_keep_alive(resp: plasma.Response, keep_alive: bool) 
         }
         out.push_str("0\r\n\r\n")
     } else {
+        let body_bytes = resp.raw_bytes()
         if !has_content_length {
             out.push_str("content-length: ")
-            out.push_u64(resp.body.len())
+            out.push_u64(body_bytes.len())
             out.push_str("\r\n")
         }
         if !has_connection {
             out.push_str(conn_hdr)
         }
         out.push_str("\r\n")
-        out.push_str(resp.body)
+        out.push_bytes(body_bytes)
     }
     out
 }

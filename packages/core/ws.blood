@@ -1,0 +1,388 @@
+/// Pure RFC 6455 WebSocket handshake, frame codec, message model, and `WsHandler` service.
+/// Zero host capabilities (`caps: []`).
+namespace plasma
+
+/// RFC 6455 WebSocket frame opcode.
+@derive(Copy, Eq, Show, std.Json)
+pub enum WsOpcode { Continuation, Text, Binary, Close, Ping, Pong }
+
+/// Returns the 4-bit wire opcode value for `op`.
+pub fn WsOpcode.to_byte(op: WsOpcode) -> u8 {
+    match op {
+        .Continuation => 0u8,
+        .Text => 1u8,
+        .Binary => 2u8,
+        .Close => 8u8,
+        .Ping => 9u8,
+        .Pong => 10u8,
+    }
+}
+
+/// Parses a 4-bit wire opcode value.
+pub fn WsOpcode.from_byte(b: u8) -> Option<WsOpcode> {
+    match b {
+        0u8 => .Some(.Continuation),
+        1u8 => .Some(.Text),
+        2u8 => .Some(.Binary),
+        8u8 => .Some(.Close),
+        9u8 => .Some(.Ping),
+        10u8 => .Some(.Pong),
+        _ => .None,
+    }
+}
+
+/// Returns true if `op` is a control frame (`Close`, `Ping`, or `Pong`).
+pub fn WsOpcode.is_control(op: WsOpcode) -> bool {
+    match op {
+        .Close | .Ping | .Pong => true,
+        _ => false,
+    }
+}
+
+/// A decoded or outbound RFC 6455 WebSocket frame.
+@derive(Eq, Show)
+pub struct WsFrame {
+    pub fin: bool = true,
+    pub opcode: WsOpcode,
+    pub masked: bool = false,
+    pub mask_key: [u8; 4] = [0u8, 0u8, 0u8, 0u8],
+    pub payload: Vec<u8> = [],
+}
+
+/// High-level WebSocket message (after reassembly/validation).
+@derive(Eq, Show, std.Json)
+pub enum WsMessage {
+    Text(str),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close { code: u16, reason: str },
+}
+
+/// Outcome of decoding a single RFC 6455 frame from a raw byte buffer.
+@derive(Eq, Show)
+pub enum WsDecodeOutcome {
+    Frame { frame: WsFrame, consumed: u64 },
+    Incomplete,
+    ProtocolError { code: u16, message: str },
+}
+
+/// Outbound actions returned by `WsHandler` callbacks.
+@derive(Eq, Show, std.Json)
+pub enum WsAction {
+    Send(WsMessage),
+    Close { code: u16, reason: str },
+}
+
+/// Blood-native WebSocket handler service (provided alongside `plasma.Handler`).
+pub shareable service WsHandler {
+    fn on_connect(req: Request) -> Result<Vec<WsAction>, HttpError>
+    fn on_message(req: Request, msg: WsMessage) -> Vec<WsAction>
+    fn on_close(req: Request, code: u16, reason: str)
+}
+
+/// Built-in WebSocket echo handler (echoes Text/Binary, replies Pong to Ping, closes cleanly on Close).
+pub layer WsHandler.Echo: WsHandler {
+    fn on_connect(_req: Request) -> Result<Vec<WsAction>, HttpError> {
+        .Ok([])
+    }
+    fn on_message(_req: Request, msg: WsMessage) -> Vec<WsAction> {
+        match msg {
+            .Text(s) => [.Send(.Text(s.clone()))],
+            .Binary(b) => [.Send(.Binary(b.clone()))],
+            .Ping(p) => [.Send(.Pong(p.clone()))],
+            .Pong(_) => [],
+            .Close { code, reason } => [.Close { code, reason: reason.clone() }],
+        }
+    }
+    fn on_close(_req: Request, _code: u16, _reason: str) {}
+}
+
+/// Built-in WebSocket handler that rejects every upgrade attempt with 403 Forbidden.
+pub layer WsHandler.Reject: WsHandler {
+    fn on_connect(_req: Request) -> Result<Vec<WsAction>, HttpError> {
+        .Err(HttpError.forbidden("websocket upgrades disabled"))
+    }
+    fn on_message(_req: Request, _msg: WsMessage) -> Vec<WsAction> { [] }
+    fn on_close(_req: Request, _code: u16, _reason: str) {}
+}
+
+/// Computes the RFC 6455 `Sec-WebSocket-Accept` value from a client `Sec-WebSocket-Key`.
+pub fn ws_accept_key(sec_websocket_key: str) -> str {
+    let input = std.bytes.Bytes.with_capacity(sec_websocket_key.len() + 36)
+    input.push_str(sec_websocket_key.trim())
+    input.push_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let data = input.view_of()
+    if data.len() >= (1u64 << 61) {
+        return ""
+    }
+    let digest: [u8; 20] = std.crypto.sha1(data)
+    std.enc.base64_str(digest, .Standard)
+}
+
+priv fn header_contains_token(req: Request, header_name: str, token: str) -> bool {
+    let want = ascii_lower(token)
+    for raw in req.headers_all(header_name) {
+        for part in ascii_lower(raw).split(",") {
+            if part.trim() == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if `req` is a well-formed RFC 6455 HTTP/1.1 WebSocket upgrade request.
+pub fn is_websocket_upgrade(req: Request) -> bool {
+    if req.method != .GET { return false }
+    let .Some(upgrade) = req.header("upgrade") else { return false }
+    if ascii_lower(upgrade.trim()) != "websocket" { return false }
+    if !header_contains_token(req, "connection", "upgrade") { return false }
+    let .Some(ver) = req.header("sec-websocket-version") else { return false }
+    if ver.trim() != "13" { return false }
+    let .Some(key) = req.header("sec-websocket-key") else { return false }
+    !key.trim().is_empty()
+}
+
+/// Validates an RFC 6455 WebSocket upgrade request and builds the `101 Switching Protocols` response.
+pub fn ws_handshake_response(req: Request, protocol: Option<str>) -> Response fails { HttpError } {
+    if req.method != .GET {
+        fail HttpError.bad_request("WebSocket upgrade requires GET")
+    }
+    let .Some(upgrade) = req.header("upgrade") else {
+        fail HttpError.bad_request("missing Upgrade: websocket header")
+    }
+    if ascii_lower(upgrade.trim()) != "websocket" {
+        fail HttpError.bad_request("expected Upgrade: websocket header")
+    }
+    if !header_contains_token(req, "connection", "upgrade") {
+        fail HttpError.bad_request("missing Connection: Upgrade header")
+    }
+    let .Some(ver) = req.header("sec-websocket-version") else {
+        fail HttpError.bad_request("missing Sec-WebSocket-Version: 13 header")
+    }
+    if ver.trim() != "13" {
+        fail HttpError.custom(426, "upgrade_required", "unsupported Sec-WebSocket-Version; expected 13")
+    }
+    let .Some(key) = req.header("sec-websocket-key") else {
+        fail HttpError.bad_request("missing Sec-WebSocket-Key header")
+    }
+    if key.trim().is_empty() {
+        fail HttpError.bad_request("empty Sec-WebSocket-Key header")
+    }
+    let accept = ws_accept_key(key)
+    let resp = Response.empty(101)
+        .with_header("upgrade", "websocket")
+        .with_header("connection", "Upgrade")
+        .with_header("sec-websocket-accept", accept)
+    if protocol is .Some(proto) {
+        if !proto.trim().is_empty() {
+            resp = resp.with_header("sec-websocket-protocol", proto.trim())
+        }
+    }
+    resp
+}
+
+/// Decodes a single RFC 6455 frame from `raw`, enforcing RSV=0, control-frame rules,
+/// optional masking requirement (`require_masked: true` for server reads), and `max_payload_bytes`.
+pub fn ws_decode_frame(raw: [u8], max_payload_bytes: u64, require_masked: bool) -> WsDecodeOutcome {
+    if raw.len() < 2 {
+        return .Incomplete
+    }
+    let b0 = raw[0]
+    let b1 = raw[1]
+    if (b0 & 0x70u8) != 0u8 {
+        return .ProtocolError { code: 1002u16, message: "non-zero RSV bits are not supported" }
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let .Some(opcode) = WsOpcode.from_byte(b0 & 0x0Fu8) else {
+        return .ProtocolError { code: 1002u16, message: "unknown WebSocket opcode" }
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    if require_masked && !masked {
+        return .ProtocolError { code: 1002u16, message: "client WebSocket frames must be masked" }
+    }
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    if opcode.is_control() {
+        if !fin {
+            return .ProtocolError { code: 1002u16, message: "control frames must not be fragmented" }
+        }
+        if len7 > 125u64 {
+            return .ProtocolError { code: 1002u16, message: "control frame payload exceeds 125 bytes" }
+        }
+    }
+
+    let cursor: u64 = 2
+    let payload_len: u64 = 0
+    if len7 < 126u64 {
+        payload_len = len7
+    } else if len7 == 126u64 {
+        if raw.len() < 4 {
+            return .Incomplete
+        }
+        payload_len = (raw[2].to_u64() << 8) | raw[3].to_u64()
+        cursor = 4
+    } else {
+        if raw.len() < 10 {
+            return .Incomplete
+        }
+        if (raw[2] & 0x80u8) != 0u8 {
+            return .ProtocolError { code: 1002u16, message: "64-bit payload length MSB must be 0" }
+        }
+        let n: u64 = 0
+        for i in 0..8 {
+            n = (n << 8) | raw[2 + i].to_u64()
+        }
+        payload_len = n
+        cursor = 10
+    }
+
+    if payload_len > max_payload_bytes {
+        return .ProtocolError { code: 1009u16, message: "WebSocket frame exceeds maximum payload size" }
+    }
+
+    let mask_key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if masked {
+        if raw.len() < cursor + 4 {
+            return .Incomplete
+        }
+        mask_key = [raw[cursor], raw[cursor + 1], raw[cursor + 2], raw[cursor + 3]]
+        cursor += 4
+    }
+
+    let avail = if raw.len() >= cursor { raw.len() - cursor } else { 0u64 }
+    if avail < payload_len {
+        return .Incomplete
+    }
+
+    let payload: Vec<u8> = []
+    for i in 0..payload_len {
+        let b = raw[cursor + i]
+        let out_b = if masked { b ^ mask_key[(i & 3u64)] } else { b }
+        payload.push(out_b)
+    }
+
+    .Frame {
+        frame: WsFrame { fin, opcode, masked, mask_key, payload: move payload },
+        consumed: cursor + payload_len,
+    }
+}
+
+/// Encodes `frame` into RFC 6455 wire bytes (7-bit, 16-bit, or 64-bit length with optional masking).
+pub fn ws_encode_frame(frame: WsFrame) -> std.bytes.Bytes {
+    let plen = frame.payload.len()
+    let out = std.bytes.Bytes.with_capacity(plen + 14)
+    let b0 = frame.opcode.to_byte() | (if frame.fin { 0x80u8 } else { 0u8 })
+    out.push_byte(b0)
+    let mask_bit: u8 = if frame.masked { 0x80u8 } else { 0u8 }
+    if plen < 126u64 {
+        out.push_byte(mask_bit | plen.to_u8())
+    } else if plen <= 65_535u64 {
+        out.push_byte(mask_bit | 126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        out.push_u64_be(plen)
+    }
+    if frame.masked {
+        for i in 0..4 {
+            out.push_byte(frame.mask_key[i])
+        }
+        for i in 0..plen {
+            out.push_byte(frame.payload[i] ^ frame.mask_key[(i & 3u64)])
+        }
+    } else {
+        for i in 0..plen {
+            out.push_byte(frame.payload[i])
+        }
+    }
+    out
+}
+
+priv fn ws_message_to_frame(msg: WsMessage, masked: bool, mask_key: [u8; 4]) -> WsFrame {
+    match msg {
+        .Text(s) => WsFrame {
+            fin: true,
+            opcode: .Text,
+            masked,
+            mask_key,
+            payload: std.bytes.of_str(s),
+        },
+        .Binary(b) => WsFrame {
+            fin: true,
+            opcode: .Binary,
+            masked,
+            mask_key,
+            payload: b.clone(),
+        },
+        .Ping(b) => WsFrame {
+            fin: true,
+            opcode: .Ping,
+            masked,
+            mask_key,
+            payload: b.clone(),
+        },
+        .Pong(b) => WsFrame {
+            fin: true,
+            opcode: .Pong,
+            masked,
+            mask_key,
+            payload: b.clone(),
+        },
+        .Close { code, reason } => {
+            let p: Vec<u8> = []
+            p.push(((code >> 8) & 0xFFu16).to_u8())
+            p.push((code & 0xFFu16).to_u8())
+            for b in std.bytes.of_str(reason) {
+                p.push(b)
+            }
+            WsFrame {
+                fin: true,
+                opcode: .Close,
+                masked,
+                mask_key,
+                payload: move p,
+            }
+        },
+    }
+}
+
+/// Encodes `msg` as an unmasked server-to-client RFC 6455 frame.
+pub fn WsMessage.encode_server(msg: WsMessage) -> std.bytes.Bytes {
+    ws_encode_frame(ws_message_to_frame(msg, false, [0u8, 0u8, 0u8, 0u8]))
+}
+
+/// Encodes `msg` as a masked client-to-server RFC 6455 frame.
+pub fn WsMessage.encode_client(msg: WsMessage, mask_key: [u8; 4]) -> std.bytes.Bytes {
+    ws_encode_frame(ws_message_to_frame(msg, true, mask_key))
+}
+
+/// Converts a complete (non-continuation) `WsFrame` into a typed `WsMessage`.
+pub fn WsFrame.to_message(frame: WsFrame) -> Result<WsMessage, (u16, str)> {
+    match frame.opcode {
+        .Text => {
+            match try { std.text.from_utf8_slice(frame.payload)? } {
+                .Ok(text) => .Ok(.Text(text)),
+                .Err(_) => .Err((1007u16, "invalid UTF-8 in text frame")),
+            }
+        },
+        .Binary => .Ok(.Binary(frame.payload.clone())),
+        .Ping => .Ok(.Ping(frame.payload.clone())),
+        .Pong => .Ok(.Pong(frame.payload.clone())),
+        .Close => {
+            if frame.payload.is_empty() {
+                return .Ok(.Close { code: 1005u16, reason: "" })
+            }
+            if frame.payload.len() == 1 {
+                return .Err((1002u16, "invalid 1-byte close frame payload"))
+            }
+            let code = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+            let reason_slice: [u8] = frame.payload[2..frame.payload.len()]
+            match try { std.text.from_utf8_slice(reason_slice)? } {
+                .Ok(reason) => .Ok(.Close { code, reason }),
+                .Err(_) => .Err((1007u16, "invalid UTF-8 in close reason")),
+            }
+        },
+        .Continuation => .Err((1002u16, "unexpected continuation frame")),
+    }
+}

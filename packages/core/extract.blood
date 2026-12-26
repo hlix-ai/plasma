@@ -33,6 +33,21 @@ pub fn Context.param(ctx: Context, name: str) -> Option<str> {
     .None
 }
 
+/// Looks up a query parameter without failing (falls back to raw text on bad percent-encoding).
+pub fn Context.query(ctx: Context, name: str) -> Option<str> {
+    Query.parse_lossy(ctx.req.raw_query()).get(name)
+}
+
+/// Looks up a query parameter without failing, returning `fallback` when absent.
+pub fn Context.query_or(ctx: Context, name: str, fallback: str) -> str {
+    ctx.query(name) ?? fallback.clone()
+}
+
+/// Returns all values of repeated query parameter `name` without failing.
+pub fn Context.query_all(ctx: Context, name: str) -> Vec<str> {
+    Query.parse_lossy(ctx.req.raw_query()).get_all(name)
+}
+
 /// Accumulates validation issues and raises `HttpError.Validation` (422) on `finish()`.
 pub struct Validator {
     priv issues: Vec<ValidationIssue>,
@@ -358,6 +373,11 @@ pub fn Query.parse(raw: str) -> Query fails { HttpError } {
     Query { pairs: move pairs }
 }
 
+/// Parses a raw query string infallibly, falling back to raw text on malformed percent-encoding.
+pub fn Query.parse_lossy(raw: str) -> Query {
+    Query { pairs: parse_query_pairs_lossy(raw) }
+}
+
 /// Parses query parameters from `ctx.req`.
 pub fn Query.from_ctx(ctx: Context) -> Query fails { HttpError } {
     Query.parse(ctx.req.raw_query())?
@@ -393,6 +413,11 @@ pub fn Query.str(ctx: Context, name: str) -> str fails { HttpError } {
 pub fn Query.opt(ctx: Context, name: str) -> Option<str> fails { HttpError } {
     let q = Query.from_ctx(ctx)?
     q.get(name)
+}
+
+/// Extracts an optional string query parameter, returning `fallback` when absent.
+pub fn Query.opt_or(ctx: Context, name: str, fallback: str) -> str fails { HttpError } {
+    Query.opt(ctx, name)? ?? fallback.clone()
 }
 
 /// Extracts a required `u64` query parameter `name`.
@@ -523,12 +548,19 @@ pub fn Cookie.require(ctx: Context, name: str) -> str fails { HttpError } {
 @derive(Copy)
 pub struct Json {}
 
+priv fn request_body_utf8(ctx: Context, loc: str) -> str fails { HttpError } {
+    try { ctx.req.body_text()? } catch {
+        std.Malformed { .. } => fail HttpError.validation_one([loc.clone()], "utf8_invalid", "Request body is not valid UTF-8"),
+    }
+}
+
 /// Decodes the JSON request body into `T`.
 pub fn Json.extract<T: std.Json>(ctx: Context) -> T fails { HttpError } {
-    if ctx.req.body.trim().is_empty() {
+    let raw = request_body_utf8(ctx, "body")?
+    if raw.trim().is_empty() {
         fail HttpError.validation_one(["body"], "missing", "Field required")
     }
-    try { std.json.decode<T>(ctx.req.body)? } catch {
+    try { std.json.decode<T>(raw)? } catch {
         bad => fail HttpError.validation_one(["body"], "json_invalid", "Invalid JSON: $bad"),
     }
 }
@@ -544,10 +576,11 @@ pub fn Json.extract_validated<T: std.Json + Validate>(ctx: Context) -> T fails {
 
 /// Validates the JSON body against `T.json_schema()` first, then decodes into `T`.
 pub fn Json.extract_schema<T: std.Json + Schema>(ctx: Context) -> T fails { HttpError } {
-    if ctx.req.body.trim().is_empty() {
+    let raw = request_body_utf8(ctx, "body")?
+    if raw.trim().is_empty() {
         fail HttpError.validation_one(["body"], "missing", "Field required")
     }
-    let parsed = try { std.json.Value.parse(ctx.req.body)? } catch {
+    let parsed = try { std.json.Value.parse(raw)? } catch {
         bad => fail HttpError.validation_one(["body"], "json_invalid", "JSON decode error: $bad"),
     }
     let issues: Vec<ValidationIssue> = []
@@ -555,7 +588,7 @@ pub fn Json.extract_schema<T: std.Json + Schema>(ctx: Context) -> T fails { Http
     if !issues.is_empty() {
         fail HttpError.validation(move issues)
     }
-    try { std.json.decode<T>(ctx.req.body)? } catch {
+    try { std.json.decode<T>(raw)? } catch {
         bad => fail HttpError.validation_one(["body"], "json_invalid", "Invalid JSON payload: $bad"),
     }
 }
@@ -577,7 +610,8 @@ pub struct Form {
 
 /// Parses a URL-encoded form body from `ctx.req`.
 pub fn Form.extract(ctx: Context) -> Form fails { HttpError } {
-    let fields = try { parse_query_pairs(ctx.req.body)? } catch {
+    let raw = request_body_utf8(ctx, "body")?
+    let fields = try { parse_query_pairs(raw)? } catch {
         std.Malformed { .. } => fail HttpError.validation_one(["body"], "form_invalid", "Malformed URL-encoded form body"),
     }
     Form { fields: move fields }
@@ -633,23 +667,41 @@ pub fn Form.all(f: Form, name: str) -> Vec<str> {
 @derive(Copy)
 pub struct RawBody {}
 
-/// Returns the raw request body as UTF-8 text.
+/// Returns the raw request body as text (lossy UTF-8 if binary bytes are attached).
 pub fn RawBody.text(ctx: Context) -> str {
-    ctx.req.body.clone()
+    match ctx.req.body_bytes {
+        .Some(b) => std.text.from_utf8_lossy(b),
+        .None => ctx.req.body.clone(),
+    }
 }
 
-/// Returns the raw request body as owned bytes.
+/// Returns the raw request body as strict UTF-8 text, failing 422 on invalid UTF-8 bytes.
+pub fn RawBody.utf8(ctx: Context) -> str fails { HttpError } {
+    request_body_utf8(ctx, "body")?
+}
+
+/// Returns the raw request body as owned bytes (preserving exact non-UTF-8 payloads).
 pub fn RawBody.bytes(ctx: Context) -> Vec<u8> {
-    std.bytes.of_str(ctx.req.body)
+    ctx.req.raw_bytes()
 }
 
-/// A single parsed part from a `multipart/form-data` request body.
+/// A single parsed part from a `multipart/form-data` request body (binary-safe).
 @derive(Eq, Show)
 pub struct MultipartPart {
     pub name: str,
     pub filename: Option<str> = .None,
     pub content_type: str = "text/plain",
     pub body: str,
+    pub bytes: Vec<u8> = [],
+}
+
+/// Returns the exact raw bytes of this multipart part.
+pub fn MultipartPart.raw_bytes(p: MultipartPart) -> Vec<u8> {
+    if !p.bytes.is_empty() || p.body.is_empty() {
+        p.bytes.clone()
+    } else {
+        std.bytes.of_str(p.body)
+    }
 }
 
 /// Parsed `multipart/form-data` request body extractor.
@@ -658,7 +710,7 @@ pub struct Multipart {
     pub parts: Vec<MultipartPart> = [],
 }
 
-/// Extracts and parses a `multipart/form-data` request body using the `boundary` from `Content-Type`.
+/// Extracts and parses a `multipart/form-data` request body over raw bytes using the `boundary` from `Content-Type`.
 pub fn Multipart.extract(ctx: Context) -> Multipart fails { HttpError } {
     let .Some(ct) = ctx.req.header("content-type") else {
         fail HttpError.validation_one(["header", "content-type"], "missing", "Missing multipart/form-data Content-Type header")
@@ -669,25 +721,35 @@ pub fn Multipart.extract(ctx: Context) -> Multipart fails { HttpError } {
     let .Some(boundary) = extract_multipart_boundary(ct) else {
         fail HttpError.validation_one(["header", "content-type"], "value_error", "Missing or empty multipart boundary")
     }
-    let delim = "--$boundary"
-    let raw_sections = ctx.req.body.split(delim)
-    if raw_sections.len() < 2 {
+    let raw = ctx.req.raw_bytes()
+    let delim = std.bytes.of_str("--$boundary")
+    let positions = find_all_bytes(raw, delim)
+    if positions.len() < 2 {
         fail HttpError.validation_one(["body"], "multipart_invalid", "Malformed multipart body: missing boundary delimiters")
     }
     let parts: Vec<MultipartPart> = []
     let saw_end = false
-    for i in 1..raw_sections.len() {
-        let section = raw_sections[i]
-        if section.starts_with("--") {
+    for idx in 0..positions.len() {
+        let after_delim = positions[idx] + delim.len()
+        if after_delim + 2 <= raw.len() && raw[after_delim] == '-' && raw[after_delim + 1] == '-' {
             saw_end = true
             break
         }
-        let trimmed = strip_leading_crlf(section)
-        if trimmed.is_empty() { continue }
-        let (head, body) = match split_multipart_part(trimmed) {
+        if idx + 1 >= positions.len() {
+            break
+        }
+        let sec_end = positions[idx + 1]
+        let sec_start = strip_leading_crlf_pos(raw, after_delim, sec_end)
+        if sec_start >= sec_end { continue }
+        let sec_slice: [u8] = raw[sec_start..sec_end]
+        let (head_end, body_rel_start) = match find_multipart_header_sep(sec_slice) {
             .Some(pair) => pair,
             .None => fail HttpError.validation_one(["body"], "multipart_invalid", "Malformed multipart part: missing header separator"),
         }
+        let head_bytes: [u8] = sec_slice[0..head_end]
+        let head = std.text.from_utf8_lossy(head_bytes)
+        let body_end = strip_trailing_crlf_pos(sec_slice, body_rel_start, sec_slice.len())
+        let body_slice: [u8] = sec_slice[body_rel_start..body_end]
         let name: str = ""
         let filename: Option<str> = .None
         let content_type: str = "text/plain"
@@ -711,11 +773,16 @@ pub fn Multipart.extract(ctx: Context) -> Multipart fails { HttpError } {
         if name.is_empty() {
             fail HttpError.validation_one(["body"], "multipart_invalid", "Multipart part missing Content-Disposition name")
         }
+        let copied: Vec<u8> = []
+        for b in body_slice {
+            copied.push(b)
+        }
         parts.push(MultipartPart {
             name,
             filename,
             content_type,
-            body: strip_trailing_crlf(body),
+            body: std.text.from_utf8_lossy(body_slice),
+            bytes: move copied,
         })
     }
     if !saw_end {
@@ -797,33 +864,60 @@ priv fn unquote_param(raw: str) -> str {
     }
 }
 
-priv fn split_multipart_part(s: str) -> Option<(str, str)> {
-    if (try s.find("\r\n\r\n")).ok() is .Some(pos) {
-        return .Some((slice_range(s, 0, pos), slice_from(s, pos + 4)))
+priv fn find_all_bytes(haystack: [u8], needle: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if needle.is_empty() || haystack.len() < needle.len() { return out }
+    let nlen = needle.len()
+    let i: u64 = 0
+    while i + nlen <= haystack.len() {
+        let matched = for j in 0..nlen {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            out.push(i)
+            i += nlen
+        } else {
+            i += 1
+        }
     }
-    if (try s.find("\n\n")).ok() is .Some(pos) {
-        return .Some((slice_range(s, 0, pos), slice_from(s, pos + 2)))
+    out
+}
+
+priv fn find_multipart_header_sep(s: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if i + 3 < s.len() && s[i] == '\r' && s[i + 1] == '\n' && s[i + 2] == '\r' && s[i + 3] == '\n' {
+            return .Some((i, i + 4))
+        }
+        if s[i] == '\n' && s[i + 1] == '\n' {
+            return .Some((i, i + 2))
+        }
+        i += 1
     }
     .None
 }
 
-priv fn strip_leading_crlf(s: str) -> str {
-    if s.starts_with("\r\n") {
-        slice_from(s, 2)
-    } else if s.starts_with("\n") {
-        slice_from(s, 1)
+priv fn strip_leading_crlf_pos(s: [u8], start: u64, end: u64) -> u64 {
+    if start + 2 <= end && s[start] == '\r' && s[start + 1] == '\n' {
+        start + 2
+    } else if start + 1 <= end && s[start] == '\n' {
+        start + 1
     } else {
-        s.clone()
+        start
     }
 }
 
-priv fn strip_trailing_crlf(s: str) -> str {
-    if s.ends_with("\r\n") {
-        slice_range(s, 0, s.len() - 2)
-    } else if s.ends_with("\n") {
-        slice_range(s, 0, s.len() - 1)
+priv fn strip_trailing_crlf_pos(s: [u8], start: u64, end: u64) -> u64 {
+    if end >= start + 2 && s[end - 2] == '\r' && s[end - 1] == '\n' {
+        end - 2
+    } else if end >= start + 1 && s[end - 1] == '\n' {
+        end - 1
     } else {
-        s.clone()
+        end
     }
 }
 

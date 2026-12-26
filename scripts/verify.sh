@@ -11,6 +11,7 @@ cd "$REPO_ROOT"
 LINT_TARGETS=(
   packages/core
   packages/serve
+  packages/static
   packages/workers
   packages/workers/wasm
   examples/hello-api

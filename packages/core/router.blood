@@ -348,23 +348,57 @@ pub fn handle_result(move outcome: Result<Response, HttpError>) -> Response {
     }
 }
 
-/// Dispatches `req` against `r`, serving `/openapi.json`, `/docs`, `/redoc` automatically,
-/// handling `HEAD` fallback for `GET`, `405 Method Not Allowed`, and `404 Not Found`.
-pub fn Router.dispatch(r: Router, req: Request, on_route: (str, Context) -> Result<Response, HttpError>) -> Response {
+/// Matched route metadata and extraction context returned by `Router.match_request`.
+@derive(Eq, Show)
+pub struct RouteMatch {
+    pub route_name: str,
+    pub ctx: Context,
+    pub is_head_fallback: bool = false,
+}
+
+/// Result of matching a `Request` against a `Router` without forcing a monolithic dispatch closure.
+@derive(Eq, Show)
+pub enum MatchOutcome {
+    Builtin(Response),
+    Matched(RouteMatch),
+    MethodNotAllowed { allow: str },
+    NotFound { path: str },
+}
+
+/// Registers a batch of routes under a shared URL `prefix` and optional OpenAPI `tag`.
+pub fn Router.route_group(move r: Router, prefix: str, tag: str, move routes: Vec<Route>) -> Router {
+    let dest = r.routes
+    for route in move routes {
+        let full_path = join_paths(prefix, route.spec.path)
+        let tags = route.spec.tags
+        if !tag.is_empty() && !str_in_list(tags, tag) {
+            tags.push(tag.clone())
+        }
+        dest.push(Route { spec: OperationSpec { path: full_path, tags: move tags, ..route.spec } })
+    }
+    Router { routes: move dest, ..r }
+}
+
+/// Matches `req` against `r`, handling built-in `/openapi.json`, `/docs`, `/redoc`,
+/// specificity-based route selection, `HEAD` fallback to `GET`, `405 Allow`, and `404`.
+pub fn Router.match_request(r: Router, req: Request) -> MatchOutcome {
     let req_path = normalize_path(req.path_only())
 
     if r.docs.enabled && (req.method == .GET || req.method == .HEAD) {
         if !r.docs.openapi_path.is_empty() && req_path == normalize_path(r.docs.openapi_path) {
             let resp = Response.json_raw(200, r.openapi_json())
-            return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
+            let final_resp = if req.method == .HEAD { Response { body: "", body_bytes: .None, ..resp } } else { resp }
+            return .Builtin(final_resp)
         }
         if !r.docs.swagger_path.is_empty() && req_path == normalize_path(r.docs.swagger_path) {
             let resp = Response.html(200, render_swagger_html(r.info.title, r.docs.openapi_path))
-            return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
+            let final_resp = if req.method == .HEAD { Response { body: "", body_bytes: .None, ..resp } } else { resp }
+            return .Builtin(final_resp)
         }
         if !r.docs.redoc_path.is_empty() && req_path == normalize_path(r.docs.redoc_path) {
             let resp = Response.html(200, render_redoc_html(r.info.title, r.docs.openapi_path))
-            return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
+            let final_resp = if req.method == .HEAD { Response { body: "", body_bytes: .None, ..resp } } else { resp }
+            return .Builtin(final_resp)
         }
     }
 
@@ -411,8 +445,11 @@ pub fn Router.dispatch(r: Router, req: Request, on_route: (str, Context) -> Resu
             route_name: spec.operation_id.clone(),
             route_pattern: spec.path.clone(),
         }
-        let resp = handle_result(on_route(spec.operation_id, ctx))
-        return if req.method == .HEAD { Response { body: "", ..resp } } else { resp }
+        return .Matched(RouteMatch {
+            route_name: spec.operation_id.clone(),
+            ctx,
+            is_head_fallback: false,
+        })
     }
 
     if head_fallback_idx is .Some(idx) {
@@ -423,8 +460,11 @@ pub fn Router.dispatch(r: Router, req: Request, on_route: (str, Context) -> Resu
             route_name: spec.operation_id.clone(),
             route_pattern: spec.path.clone(),
         }
-        let resp = handle_result(on_route(spec.operation_id, ctx))
-        return Response { body: "", chunks: [], is_stream: false, ..resp }
+        return .Matched(RouteMatch {
+            route_name: spec.operation_id.clone(),
+            ctx,
+            is_head_fallback: true,
+        })
     }
 
     if !allowed_methods.is_empty() {
@@ -437,10 +477,29 @@ pub fn Router.dispatch(r: Router, req: Request, on_route: (str, Context) -> Resu
         if has_get && !method_in_list(allowed_methods, .HEAD) {
             allow_parts.push("HEAD")
         }
-        return Response.method_not_allowed(std.text.join(allow_parts, ", "))
+        return .MethodNotAllowed { allow: std.text.join(allow_parts, ", ") }
     }
 
-    Response.not_found("route not found: $req_path")
+    .NotFound { path: req_path }
+}
+
+/// Dispatches `req` against `r`, serving `/openapi.json`, `/docs`, `/redoc` automatically,
+/// handling `HEAD` fallback for `GET`, `405 Method Not Allowed`, and `404 Not Found`.
+pub fn Router.dispatch(r: Router, req: Request, on_route: (str, Context) -> Result<Response, HttpError>) -> Response {
+    let is_head = req.method == .HEAD
+    match r.match_request(req) {
+        .Builtin(resp) => resp,
+        .Matched(m) => {
+            let resp = handle_result(on_route(m.route_name, m.ctx))
+            if is_head || m.is_head_fallback {
+                Response { body: "", body_bytes: .None, chunks: [], is_stream: false, ..resp }
+            } else {
+                resp
+            }
+        },
+        .MethodNotAllowed { allow } => Response.method_not_allowed(allow),
+        .NotFound { path } => Response.not_found("route not found: $path"),
+    }
 }
 
 priv fn split_segments(path: str) -> Vec<str> {
@@ -553,6 +612,13 @@ priv fn match_pattern(pattern: str, path: str) -> Option<(Vec<u8>, bool, Vec<Pat
 priv fn method_in_list(list: [Method], want: Method) -> bool {
     for m in list {
         if m == want { return true }
+    }
+    false
+}
+
+priv fn str_in_list(list: [str], want: str) -> bool {
+    for item in list {
+        if item == want { return true }
     }
     false
 }

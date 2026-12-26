@@ -1,4 +1,5 @@
-/// Pure JSON request/response bridge for serverless and Cloudflare Workers edge hosts.
+/// Pure JSON/Base64 request, response, KV, and Hibernating WebSocket bridge
+/// for serverless and Cloudflare Workers edge hosts (`caps: []`).
 namespace plasma.workers
 
 /// Metadata envelope emitted to the edge host before any streamed body chunks.
@@ -7,7 +8,24 @@ pub struct ResponseEnvelope {
     pub status: u16,
     pub headers: Vec<plasma.Header> = [],
     pub body: str = "",
+    pub body_base64: Option<str> = .None,
     pub is_stream: bool = false,
+}
+
+/// Wire request envelope supporting both UTF-8 `body` and binary-safe `body_base64`.
+@derive(Eq, Show, std.Json)
+pub struct RequestEnvelope {
+    pub method: plasma.Method,
+    pub path: str,
+    pub headers: Vec<plasma.Header> = [],
+    pub body: str = "",
+    pub body_base64: Option<str> = .None,
+    pub client_ip: str = "",
+    pub request_id: str = "",
+    pub trace_parent: str = "",
+    pub principal: Option<plasma.Principal> = .None,
+    pub session: Option<plasma.Session> = .None,
+    pub extensions: Vec<plasma.ExtensionEntry> = [],
 }
 
 /// Sink implemented by edge hosts (Cloudflare Workers JS or in-memory tests).
@@ -40,20 +58,73 @@ pub layer EdgeSink.Memory: EdgeSink, EdgeSink.Read {
     }
 }
 
-/// Decodes a JSON `plasma.Request`, invokes `plasma.Handler.handle`, emits the response envelope
-/// (plus chunks for streaming/SSE responses) through `EdgeSink`, and returns the HTTP status code.
+/// Optional async host KV service (implemented via JSPI in Workers or `HostKv.Memory` in tests).
+pub shareable service HostKv {
+    fn get(key: str) -> Option<str>
+}
+
+/// In-memory `HostKv` layer for offline tests.
+pub layer HostKv.Memory(entries: Map<str, str>): HostKv {
+    fn get(key: str) -> Option<str> {
+        entries.get_cloned(key)
+    }
+}
+
+priv fn envelope_to_request(move env: RequestEnvelope) -> Result<plasma.Request, str> {
+    let body_bytes: Option<Vec<u8>> = match move env.body_base64 {
+        .Some(b64) => {
+            let decoded = match try { std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)? } {
+                .Ok(bytes) => bytes,
+                .Err(_) => return .Err("invalid base64 in request body_base64"),
+            }
+            .Some(move decoded)
+        },
+        .None => .None,
+    }
+    let body = if body_bytes.is_some() { "" } else { env.body }
+    .Ok(plasma.Request {
+        method: env.method,
+        path: env.path,
+        headers: move env.headers,
+        body,
+        body_bytes: move body_bytes,
+        extensions: move env.extensions,
+        client_ip: env.client_ip,
+        request_id: env.request_id,
+        trace_parent: env.trace_parent,
+        principal: move env.principal,
+        session: move env.session,
+    })
+}
+
+/// Decodes a JSON `RequestEnvelope` (or plain `plasma.Request`), invokes `plasma.Handler.handle`,
+/// emits the response envelope (with `body_base64` for binary responses or chunks for SSE/streams)
+/// through `EdgeSink`, and returns the HTTP status code.
 pub fn handle_json_request(req_json: str) -> u16 needs { plasma.Handler, EdgeSink } {
-    let decoded: Result<plasma.Request, std.json.Bad> = try {
-        std.json.decode<plasma.Request>(req_json)?
+    let decoded: Result<RequestEnvelope, std.json.Bad> = try {
+        std.json.decode<RequestEnvelope>(req_json)?
     }
     let resp = match move decoded {
-        .Ok(req) => plasma.Handler.handle(req),
+        .Ok(env) => match envelope_to_request(move env) {
+            .Ok(req) => plasma.Handler.handle(req),
+            .Err(msg) => plasma.HttpError.bad_request(msg).to_response(),
+        },
         .Err(bad) => plasma.HttpError.bad_request("invalid request envelope: $bad").to_response(),
     }
+    let body_b64: Option<str> = if !resp.is_stream {
+        match resp.body_bytes {
+            .Some(raw) => .Some(std.enc.base64_str(raw, .Standard)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let body_str = if resp.is_stream || body_b64.is_some() { "" } else { resp.body.clone() }
     let env = ResponseEnvelope {
         status: resp.status,
         headers: resp.headers.clone(),
-        body: if resp.is_stream { "" } else { resp.body.clone() },
+        body: body_str,
+        body_base64: body_b64,
         is_stream: resp.is_stream,
     }
     EdgeSink.emit_response(std.json.encode(env))
@@ -67,4 +138,117 @@ pub fn handle_json_request(req_json: str) -> u16 needs { plasma.Handler, EdgeSin
         }
     }
     resp.status
+}
+
+/// Serializable outbound action for Cloudflare Workers Hibernating WebSockets.
+@derive(Eq, Show, std.Json)
+pub struct WsWireAction {
+    pub kind: str,
+    pub text: Option<str> = .None,
+    pub bytes_base64: Option<str> = .None,
+    pub code: u16 = 1000,
+    pub reason: str = "",
+}
+
+/// Inbound lifecycle event for Cloudflare Workers Hibernating WebSockets (`connect`/`text`/`binary`/`ping`/`close`).
+@derive(Eq, Show, std.Json)
+pub struct WsEventEnvelope {
+    pub kind: str,
+    pub request: plasma.Request,
+    pub text: Option<str> = .None,
+    pub bytes_base64: Option<str> = .None,
+    pub code: u16 = 1000,
+    pub reason: str = "",
+}
+
+/// Response envelope returned to the Hibernating WebSocket Durable Object host.
+@derive(Eq, Show, std.Json)
+pub struct WsActionsEnvelope {
+    pub accepted: bool = true,
+    pub status: u16 = 101,
+    pub error: Option<str> = .None,
+    pub actions: Vec<WsWireAction> = [],
+}
+
+priv fn actions_to_wire(actions: [plasma.WsAction]) -> Vec<WsWireAction> {
+    let out: Vec<WsWireAction> = []
+    for action in actions {
+        match action {
+            .Send(msg) => match msg {
+                .Text(s) => out.push(WsWireAction { kind: "text", text: .Some(s.clone()) }),
+                .Binary(b) => out.push(WsWireAction { kind: "binary", bytes_base64: .Some(std.enc.base64_str(b, .Standard)) }),
+                .Ping(b) => out.push(WsWireAction { kind: "ping", bytes_base64: .Some(std.enc.base64_str(b, .Standard)) }),
+                .Pong(b) => out.push(WsWireAction { kind: "pong", bytes_base64: .Some(std.enc.base64_str(b, .Standard)) }),
+                .Close { code, reason } => out.push(WsWireAction { kind: "close", code, reason: reason.clone() }),
+            },
+            .Close { code, reason } => out.push(WsWireAction { kind: "close", code, reason: reason.clone() }),
+        }
+    }
+    out
+}
+
+/// Dispatches a JSON `WsEventEnvelope` through `plasma.WsHandler` and returns a JSON `WsActionsEnvelope`.
+pub fn handle_ws_event_json(event_json: str) -> str needs { plasma.WsHandler } {
+    let decoded: Result<WsEventEnvelope, std.json.Bad> = try {
+        std.json.decode<WsEventEnvelope>(event_json)?
+    }
+    let env = match move decoded {
+        .Err(bad) => WsActionsEnvelope {
+            accepted: false,
+            status: 400,
+            error: .Some("invalid ws event: $bad"),
+        },
+        .Ok(ev) => match ev.kind {
+            "connect" => match plasma.WsHandler.on_connect(ev.request) {
+                .Ok(actions) => WsActionsEnvelope {
+                    accepted: true,
+                    status: 101,
+                    actions: actions_to_wire(actions),
+                },
+                .Err(err) => {
+                    let resp = err.to_response()
+                    WsActionsEnvelope {
+                        accepted: false,
+                        status: resp.status,
+                        error: .Some(resp.body),
+                    }
+                },
+            },
+            "text" => {
+                let text = ev.text ?? ""
+                let actions = plasma.WsHandler.on_message(ev.request, .Text(text))
+                WsActionsEnvelope { actions: actions_to_wire(actions) }
+            },
+            "binary" => {
+                let b64 = ev.bytes_base64 ?? ""
+                match try { std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)? } {
+                    .Ok(bytes) => {
+                        let actions = plasma.WsHandler.on_message(ev.request, .Binary(move bytes))
+                        WsActionsEnvelope { actions: actions_to_wire(actions) }
+                    },
+                    .Err(_) => WsActionsEnvelope {
+                        accepted: false,
+                        status: 400,
+                        error: .Some("invalid base64 in ws binary event"),
+                    },
+                }
+            },
+            "ping" => {
+                let b64 = ev.bytes_base64 ?? ""
+                let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)).ok() ?? []
+                let actions = plasma.WsHandler.on_message(ev.request, .Ping(move bytes))
+                WsActionsEnvelope { actions: actions_to_wire(actions) }
+            },
+            "close" => {
+                plasma.WsHandler.on_close(ev.request, ev.code, ev.reason)
+                WsActionsEnvelope { actions: [] }
+            },
+            other => WsActionsEnvelope {
+                accepted: false,
+                status: 400,
+                error: .Some("unknown ws event kind: $other"),
+            },
+        },
+    }
+    std.json.encode(env)
 }

@@ -96,7 +96,22 @@ pub fn TestRequest.form(move tr: TestRequest, pairs: [(str, str)]) -> TestReques
 
 /// Sets a raw text body.
 pub fn TestRequest.body(move tr: TestRequest, raw: str) -> TestRequest {
-    TestRequest { req: Request { body: raw.clone(), ..tr.req }, ..tr }
+    TestRequest { req: Request { body: raw.clone(), body_bytes: .None, ..tr.req }, ..tr }
+}
+
+/// Sets raw binary body bytes and `content-type`.
+pub fn TestRequest.bytes(move tr: TestRequest, content_type: str, data: [u8]) -> TestRequest {
+    let copied: Vec<u8> = []
+    for b in data {
+        copied.push(b)
+    }
+    let next = tr.req.with_header("content-type", content_type)
+    TestRequest { req: next.with_bytes(move copied), ..tr }
+}
+
+/// Attaches a string extension entry onto the request.
+pub fn TestRequest.ext(move tr: TestRequest, key: str, value: str) -> TestRequest {
+    TestRequest { req: tr.req.with_ext(key, value), ..tr }
 }
 
 /// Sets the simulated client IP address.
@@ -135,6 +150,9 @@ pub fn TestResponse.status(r: TestResponse) -> u16 { r.response.status }
 
 /// Returns the response body string.
 pub fn TestResponse.body(r: TestResponse) -> str { r.response.body.clone() }
+
+/// Returns the exact raw response body bytes.
+pub fn TestResponse.bytes(r: TestResponse) -> Vec<u8> { r.response.raw_bytes() }
 
 /// Returns the first header value matching `name` (case-insensitive).
 pub fn TestResponse.header(r: TestResponse, name: str) -> Option<str> { r.response.header(name) }

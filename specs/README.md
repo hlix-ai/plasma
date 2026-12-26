@@ -8,6 +8,7 @@ These TLA+ specifications model Plasma's safety-critical protocols and mirror th
 | [SessionLifecycle.tla](SessionLifecycle.tla) | `packages/core/tests/verify_models_tests.blood` (`SessModel`) | `NoDeletedSessionLeak`, `SetAlwaysMarksDirty`, `NoOrphanKey` |
 | [SecurityMiddleware.tla](SecurityMiddleware.tla) | `packages/core/tests/verify_models_tests.blood` (`SecModel`) | `NoUnauthenticatedProtectedAccess`, `NoNonAdminAccess`, `NoEvilOriginAllowed`, `NoWildcardWithCredentials`, `PreflightNeverRunsHandler` |
 | [Http1Framing.tla](Http1Framing.tla) | `packages/serve/tests/verify_http1_tests.blood` | `NoTeAndClAccepted`, `NoConflictingClAccepted`, `BodyCompleteBeforeAccept` |
+| [WebSocketLifecycle.tla](WebSocketLifecycle.tla) | `packages/core/tests/verify_ws_tests.blood` | `NoFramesAfterClose`, `ProtocolErrorClosesImmediately`, `NoDataWithoutHandshake`, `ClosingHasInitiator` |
 
 ## Running TLC
 
@@ -22,6 +23,7 @@ java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config specs/SessionLifecycle.cfg specs/SessionLifecycle.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config specs/SecurityMiddleware.cfg specs/SecurityMiddleware.tla
 java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config specs/Http1Framing.cfg specs/Http1Framing.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config specs/WebSocketLifecycle.cfg specs/WebSocketLifecycle.tla
 ```
 
 Latest TLC2 verification results (0 errors across every spec):
@@ -31,6 +33,7 @@ Latest TLC2 verification results (0 errors across every spec):
 | `RateLimit` | 2,596 | 979 |
 | `Http1Framing` | 193 | 120 |
 | `SecurityMiddleware` | 73 | 73 |
+| `WebSocketLifecycle` | 39 | 22 |
 | `SessionLifecycle` | 9 | 4 |
 
 Every specification above is also exhaustively proved directly inside `blood test` using Anomaly's `pkg/verify` model checker (`Proof.Proved`), with conformance checks against the live middleware/handlers and mutation checks verifying each invariant catches real bugs.

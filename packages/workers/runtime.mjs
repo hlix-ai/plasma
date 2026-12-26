@@ -1,19 +1,92 @@
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+function bytesToBase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function isBinaryContentType(ct) {
+  if (!ct) return false;
+  const low = ct.toLowerCase();
+  return (
+    low.startsWith("application/octet-stream") ||
+    low.startsWith("image/") ||
+    low.startsWith("audio/") ||
+    low.startsWith("video/") ||
+    low.startsWith("application/pdf") ||
+    low.startsWith("application/wasm") ||
+    low.startsWith("application/zip") ||
+    low.startsWith("application/gzip") ||
+    low.startsWith("multipart/form-data")
+  );
+}
+
+const HAS_JSPI =
+  typeof WebAssembly.Suspending === "function" &&
+  typeof WebAssembly.promising === "function";
+
 /**
- * Instantiates the compiled Plasma Wasm module with Cloudflare Workers host callbacks.
+ * Instantiates the compiled Plasma Wasm module with Cloudflare Workers host callbacks,
+ * binary envelope support, and optional JSPI async KV bindings.
  */
-function instantiatePlasma(wasmModule, onResponse, onChunk) {
+function instantiatePlasma(wasmModule, env, onResponse, onChunk) {
   let exportsRef;
+  let lastKvValue = new Uint8Array();
   const viewBytes = (ptr, len) => new Uint8Array(exportsRef.memory.buffer, ptr >>> 0, len >>> 0);
   const readUtf8 = (ptr, len) => dec.decode(viewBytes(ptr, len));
+
+  const kvGetLenImpl = async (ptr, len) => {
+    const key = readUtf8(ptr, len);
+    if (!env?.KV || typeof env.KV.get !== "function") {
+      lastKvValue = new Uint8Array();
+      return -1;
+    }
+    const val = await env.KV.get(key);
+    if (val === null || val === undefined) {
+      lastKvValue = new Uint8Array();
+      return -1;
+    }
+    lastKvValue = enc.encode(String(val));
+    return lastKvValue.length;
+  };
+
+  const syncKvGetLen = (ptr, len) => {
+    const key = readUtf8(ptr, len);
+    if (!env?.KV || typeof env.KV.get !== "function") {
+      lastKvValue = new Uint8Array();
+      return -1;
+    }
+    const val = env.KV.get(key);
+    if (val === null || val === undefined || typeof val.then === "function") {
+      lastKvValue = new Uint8Array();
+      return -1;
+    }
+    lastKvValue = enc.encode(String(val));
+    return lastKvValue.length;
+  };
 
   const imports = {
     env: {
       plasma_emit_response: (ptr, len) => onResponse(readUtf8(ptr, len)),
       plasma_emit_chunk: (ptr, len) => onChunk(readUtf8(ptr, len)),
       plasma_now_ms: () => BigInt(Date.now()),
+      plasma_kv_get_len: HAS_JSPI ? new WebAssembly.Suspending(kvGetLenImpl) : syncKvGetLen,
+      plasma_kv_get_take: (ptr, len) => {
+        viewBytes(ptr, len).set(lastKvValue.subarray(0, len >>> 0));
+      },
     },
   };
 
@@ -21,46 +94,69 @@ function instantiatePlasma(wasmModule, onResponse, onChunk) {
   exportsRef = instance.exports;
   exportsRef.__wasm_call_ctors?.();
 
+  const callWithBytes = async (fn, payloadStr) => {
+    const payload = enc.encode(payloadStr);
+    const ptr = exportsRef.blood_alloc(payload.length, 16) >>> 0;
+    if (ptr === 0 && payload.length > 0) {
+      throw new Error("Wasm blood_alloc failed");
+    }
+    viewBytes(ptr, payload.length).set(payload);
+    try {
+      const result = HAS_JSPI
+        ? await WebAssembly.promising(fn)(ptr, payload.length)
+        : fn(ptr, payload.length);
+      return result >>> 0;
+    } finally {
+      if (typeof exportsRef.blood_free === "function" && ptr !== 0) {
+        exportsRef.blood_free(ptr, payload.length);
+      }
+    }
+  };
+
   return {
     probe() {
       const length = exportsRef.plasma_probe() >>> 0;
-      return { length, memoryBytes: exportsRef.memory.buffer.byteLength };
+      return { length, memoryBytes: exportsRef.memory.buffer.byteLength, jspi: HAS_JSPI };
     },
-    handle(requestJson) {
-      const payload = enc.encode(requestJson);
-      const ptr = exportsRef.blood_alloc(payload.length, 16) >>> 0;
-      if (ptr === 0 && payload.length > 0) {
-        throw new Error("Wasm blood_alloc failed");
-      }
-      viewBytes(ptr, payload.length).set(payload);
-      try {
-        return exportsRef.plasma_handle(ptr, payload.length) >>> 0;
-      } finally {
-        if (typeof exportsRef.blood_free === "function" && ptr !== 0) {
-          exportsRef.blood_free(ptr, payload.length);
-        }
-      }
+    async handle(requestJson) {
+      return callWithBytes(exportsRef.plasma_handle, requestJson);
+    },
+    async wsEvent(eventJson) {
+      return callWithBytes(exportsRef.plasma_ws_event, eventJson);
     },
   };
 }
 
-function toRequestEnvelope(req, bodyText) {
+async function toRequestEnvelope(req) {
   const url = new URL(req.url);
   const headers = [];
   req.headers.forEach((value, name) => {
     headers.push({ name, value });
   });
-  return JSON.stringify({
+  let body = "";
+  let bodyBase64 = null;
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    const ct = req.headers.get("content-type") ?? "";
+    if (isBinaryContentType(ct)) {
+      const buf = new Uint8Array(await req.arrayBuffer());
+      bodyBase64 = bytesToBase64(buf);
+    } else {
+      body = await req.text();
+    }
+  }
+  return {
     method: req.method.toUpperCase(),
     path: `${url.pathname}${url.search}`,
     headers,
-    body: bodyText,
+    body,
+    body_base64: bodyBase64,
     client_ip: req.headers.get("cf-connecting-ip") ?? "",
     request_id: "",
     trace_parent: req.headers.get("traceparent") ?? "",
     principal: null,
     session: null,
-  });
+    extensions: [],
+  };
 }
 
 function buildResponseFromEnvelope(rawEnvelope, chunks) {
@@ -84,7 +180,27 @@ function buildResponseFromEnvelope(rawEnvelope, chunks) {
     return new Response(readable, { status: parsed.status, headers });
   }
   const nullBody = parsed.status === 204 || parsed.status === 205 || parsed.status === 304;
-  return new Response(nullBody ? null : (parsed.body ?? ""), { status: parsed.status, headers });
+  if (nullBody) {
+    return new Response(null, { status: parsed.status, headers });
+  }
+  if (typeof parsed.body_base64 === "string") {
+    return new Response(base64ToBytes(parsed.body_base64), { status: parsed.status, headers });
+  }
+  return new Response(parsed.body ?? "", { status: parsed.status, headers });
+}
+
+function applyWsActions(ws, rawActionsEnvelope) {
+  const parsed = JSON.parse(rawActionsEnvelope);
+  for (const action of parsed.actions ?? []) {
+    if (action.kind === "text") {
+      ws.send(action.text ?? "");
+    } else if (action.kind === "binary") {
+      ws.send(base64ToBytes(action.bytes_base64 ?? ""));
+    } else if (action.kind === "close") {
+      ws.close(action.code ?? 1000, action.reason ?? "");
+    }
+  }
+  return parsed;
 }
 
 /**
@@ -92,21 +208,20 @@ function buildResponseFromEnvelope(rawEnvelope, chunks) {
  */
 export function createPlasmaWorker(wasmModule) {
   return {
-    async fetch(req) {
+    async fetch(req, env = {}) {
       const url = new URL(req.url);
       if (url.pathname === "/probe") {
-        const host = instantiatePlasma(wasmModule, () => {}, () => {});
+        const host = instantiatePlasma(wasmModule, env, () => {}, () => {});
         const result = host.probe();
         return Response.json(result, { status: result.length > 0 ? 200 : 500 });
       }
 
-      const body = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
-      const requestJson = toRequestEnvelope(req, body);
-
+      const envelope = await toRequestEnvelope(req);
       let envelopeRaw = "";
       const chunks = [];
       const host = instantiatePlasma(
         wasmModule,
+        env,
         (payload) => {
           envelopeRaw = payload;
         },
@@ -115,11 +230,79 @@ export function createPlasmaWorker(wasmModule) {
         }
       );
 
-      const status = host.handle(requestJson);
+      const status = await host.handle(JSON.stringify(envelope));
       if (!envelopeRaw) {
         return Response.json({ error: "empty wasm response" }, { status: status || 500 });
       }
       return buildResponseFromEnvelope(envelopeRaw, chunks);
     },
+  };
+}
+
+/**
+ * Creates a Cloudflare Workers Hibernating WebSocket Durable Object class backed by `plasma_ws_event`.
+ */
+export function createPlasmaHibernatingDO(wasmModule) {
+  return class PlasmaHibernatingWebSocketDO {
+    constructor(state, env = {}) {
+      this.state = state;
+      this.env = env;
+    }
+
+    async _dispatchWsEvent(event) {
+      let raw = "";
+      const host = instantiatePlasma(this.wasmModule ?? wasmModule, this.env, (p) => {
+        raw = p;
+      }, () => {});
+      await host.wsEvent(JSON.stringify(event));
+      return raw;
+    }
+
+    _metaFor(ws) {
+      return typeof ws.deserializeAttachment === "function"
+        ? ws.deserializeAttachment()
+        : { method: "GET", path: "/ws", headers: [], body: "" };
+    }
+
+    async fetch(req) {
+      const reqEnv = await toRequestEnvelope(req);
+      const raw = await this._dispatchWsEvent({
+        kind: "connect",
+        request: reqEnv,
+      });
+      const parsed = JSON.parse(raw);
+      if (!parsed.accepted) {
+        return new Response(parsed.error ?? "rejected", { status: parsed.status ?? 403 });
+      }
+      if (typeof WebSocketPair === "function") {
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair);
+        this.state.acceptWebSocket(server);
+        if (typeof server.serializeAttachment === "function") {
+          server.serializeAttachment(reqEnv);
+        }
+        applyWsActions(server, raw);
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      return Response.json(parsed, {
+        status: 200,
+        headers: { "x-plasma-ws-status": "101" },
+      });
+    }
+
+    async webSocketMessage(ws, message) {
+      const request = this._metaFor(ws);
+      const isText = typeof message === "string";
+      const event = isText
+        ? { kind: "text", request, text: message }
+        : { kind: "binary", request, bytes_base64: bytesToBase64(new Uint8Array(message)) };
+      const raw = await this._dispatchWsEvent(event);
+      return applyWsActions(ws, raw);
+    }
+
+    async webSocketClose(ws, code = 1000, reason = "") {
+      const request = this._metaFor(ws);
+      await this._dispatchWsEvent({ kind: "close", request, code, reason });
+    }
   };
 }

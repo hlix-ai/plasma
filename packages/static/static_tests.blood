@@ -1,0 +1,139 @@
+/// Offline `std.sys.MemFs` tests and Anomaly `pkg/verify` path-traversal proofs for `plasma.static`.
+namespace plasma.static
+
+priv layer ApiFallback: plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        plasma.Response.text(200, "api:${req.path_only()}")
+    }
+}
+
+test "static serves html, binary png, index.html, HEAD, ETag 304, Range 206/416, and falls through" {
+    let png_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0xFFu8, 0x00u8]
+    let cfg = StaticConfig { root_dir: "/public", url_prefix: "/assets" }
+
+    provide { std.sys.MemFs(), ApiFallback, Handler.StaticFiles(cfg) } {
+        (try std.sys.Fs.make_dir_all("/public/sub"))?
+        (try std.sys.Fs.write("/public/index.html", std.bytes.of_str("<h1>Hello</h1>")))?
+        (try std.sys.Fs.write("/public/sub/index.html", std.bytes.of_str("<h1>Sub</h1>")))?
+        (try std.sys.Fs.write("/public/logo.png", png_bytes))?
+        (try std.sys.Fs.write("/public/hello.txt", std.bytes.of_str("0123456789")))?
+
+        // Directory index
+        let idx = plasma.TestClient.get("/assets").send()
+        assert idx.status() == 200u16
+        assert idx.body() == ""
+        assert std.text.from_utf8_lossy(idx.bytes()) == "<h1>Hello</h1>"
+        assert idx.header("content-type") == .Some("text/html; charset=utf-8")
+
+        let sub = plasma.TestClient.get("/assets/sub").send()
+        assert sub.status() == 200u16
+        assert std.text.from_utf8_lossy(sub.bytes()) == "<h1>Sub</h1>"
+
+        // Exact binary round-trip
+        let png = plasma.TestClient.get("/assets/logo.png").send()
+        assert png.status() == 200u16
+        assert png.header("content-type") == .Some("image/png")
+        assert png.bytes() == png_bytes
+
+        // ETag + 304 Not Modified
+        let first = plasma.TestClient.get("/assets/hello.txt").send()
+        assert first.status() == 200u16
+        let etag = first.header("etag") ?? ""
+        assert !etag.is_empty()
+        let not_mod = plasma.TestClient.get("/assets/hello.txt").header("if-none-match", etag).send()
+        assert not_mod.status() == 304u16
+        assert not_mod.bytes().is_empty()
+        assert not_mod.header("etag") == .Some(etag)
+
+        // Range 206 + 416
+        let partial = plasma.TestClient.get("/assets/hello.txt").header("range", "bytes=2-5").send()
+        assert partial.status() == 206u16
+        assert partial.header("content-range") == .Some("bytes 2-5/10")
+        assert std.text.from_utf8_lossy(partial.bytes()) == "2345"
+
+        let suffix = plasma.TestClient.get("/assets/hello.txt").header("range", "bytes=-3").send()
+        assert suffix.status() == 206u16
+        assert suffix.header("content-range") == .Some("bytes 7-9/10")
+        assert std.text.from_utf8_lossy(suffix.bytes()) == "789"
+
+        let bad_range = plasma.TestClient.get("/assets/hello.txt").header("range", "bytes=50-60").send()
+        assert bad_range.status() == 416u16
+        assert bad_range.header("content-range") == .Some("bytes */10")
+
+        // HEAD returns headers with empty body
+        let head = plasma.TestClient.head("/assets/hello.txt").send()
+        assert head.status() == 200u16
+        assert head.header("content-length") == .Some("10")
+        assert head.bytes().is_empty()
+
+        // Fallthrough to inner API handler
+        let api = plasma.TestClient.get("/api/users").send()
+        assert api.status() == 200u16
+        assert api.body() == "api:/api/users"
+
+        let missing = plasma.TestClient.get("/assets/nope.txt").send()
+        assert missing.status() == 200u16
+        assert missing.body() == "api:/assets/nope.txt"
+    }
+}
+
+test "static blocks path traversal attacks" {
+    assert resolve_safe_path("/public", "/../etc/passwd").is_none()
+    assert resolve_safe_path("/public", "/sub/../../etc/passwd").is_none()
+    assert resolve_safe_path("/public", "/%2e%2e/secret").is_none()
+    assert resolve_safe_path("/public", "/%2E%2E%2Fsecret").is_none()
+    assert resolve_safe_path("/public", "/a\\b").is_none()
+    assert resolve_safe_path("/public", "/a%00b").is_none()
+    assert resolve_safe_path("/public", "/C:/windows/win.ini").is_none()
+    assert resolve_safe_path("/public", "/sub/file.js") == .Some("/public/sub/file.js")
+
+    let cfg = StaticConfig { root_dir: "/public", url_prefix: "/assets" }
+    provide { std.sys.MemFs(), ApiFallback, Handler.StaticFiles(cfg) } {
+        (try std.sys.Fs.write("/secret.txt", std.bytes.of_str("top-secret")))?
+        (try std.sys.Fs.make_dir_all("/public"))?
+        let r1 = plasma.TestClient.get("/assets/%2e%2e/secret.txt").send()
+        assert r1.status() == 400u16
+        let r2 = plasma.TestClient.get("/assets/..\\secret.txt").send()
+        assert r2.status() == 400u16
+    }
+}
+
+test "verify property: resolve_safe_path never escapes root" {
+    verify.property(.{ seed: 4242, trials: 120 }) { mut t =>
+        let len = t.pick(24)
+        let alpha = "ab/.%2eE0\\:\x00-"
+        let buf = std.bytes.Bytes.with_capacity(len)
+        for _ in 0..len {
+            buf.push_byte(alpha.byte(t.pick(alpha.len())))
+        }
+        let raw = std.bytes.Bytes.into_str_lossy(move buf)
+        match resolve_safe_path("/srv/www", raw) {
+            .Some(resolved) => {
+                (resolved == "/srv/www" || resolved.starts_with("/srv/www/"))
+                    && !resolved.contains("..")
+                    && !resolved.contains("\\")
+            },
+            .None => true,
+        }
+    }
+}
+
+@tag("fuzz")
+test "fuzz: resolve_safe_path never traps or escapes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(48)
+    let buf = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        buf.push_byte(t.pick(128).to_u8())
+    }
+    let raw = std.bytes.Bytes.into_str_lossy(move buf)
+    let safe = match resolve_safe_path("/srv/www", raw) {
+        .Some(resolved) => {
+            (resolved == "/srv/www" || resolved.starts_with("/srv/www/"))
+                && !resolved.contains("..")
+                && !resolved.contains("\\")
+        },
+        .None => true,
+    }
+    assert safe
+}

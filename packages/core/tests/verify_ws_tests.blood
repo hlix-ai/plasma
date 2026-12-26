@@ -1,0 +1,212 @@
+/// Unit, property, and fuzz tests for WebSockets, binary bodies, multipart binary uploads,
+/// request extensions, query helpers, modular router matching, ETag/304, and gzip compression.
+namespace plasma
+
+test "binary Request and Response preserve exact non-UTF-8 bytes" {
+    let raw: Vec<u8> = [0x00u8, 0xFFu8, 0xFEu8, 0x80u8, 0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+    let req = TestClient.post("/bin").bytes("application/octet-stream", raw).build()
+    assert req.raw_bytes() == raw
+    assert (try req.body_text()).is_err()
+
+    let resp = Response.bytes(200, "application/octet-stream", raw)
+    assert resp.body == ""
+    assert resp.body_len() == 8u64
+    assert resp.raw_bytes() == raw
+}
+
+test "Multipart.extract preserves exact binary file bytes" {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str("--bnd\r\n")
+    payload.push_str("Content-Disposition: form-data; name=\"meta\"\r\n\r\n")
+    payload.push_str("hello\r\n")
+    payload.push_str("--bnd\r\n")
+    payload.push_str("Content-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n")
+    payload.push_str("Content-Type: application/octet-stream\r\n\r\n")
+    let bin: Vec<u8> = [0x00u8, 0xFFu8, 0xFEu8, 0x80u8, 0x01u8, 0x02u8]
+    payload.push_bytes(bin)
+    payload.push_str("\r\n--bnd--\r\n")
+    let req = TestClient.post("/upload")
+        .bytes("multipart/form-data; boundary=bnd", payload.view_of())
+        .build()
+    let ctx = Context.from_request(req)
+    let mp = Multipart.extract(ctx)?
+    assert mp.field("meta") == .Some("hello")
+    let .Some(file) = mp.file("file") else { fail HttpError.internal("missing file part") }
+    assert file.filename == .Some("a.bin")
+    assert file.raw_bytes() == bin
+}
+
+test "request extensions and infallible Context.query helpers work cleanly" {
+    let req = TestClient.get("/items?tag=a&tag=b&bad=%ZZ")
+        .ext("tenant", "org-42")
+        .build()
+    assert req.ext("tenant") == .Some("org-42")
+    let req2 = req.clone().with_ext("tenant", "org-99").with_ext("role", "admin")
+    assert req2.ext("tenant") == .Some("org-99")
+    assert req2.ext("role") == .Some("admin")
+
+    provide { RequestScope(req2) } {
+        assert CurrentRequest.request_ext("tenant") == .Some("org-99")
+        assert CurrentRequest.request_ext("missing").is_none()
+    }
+
+    let ctx = Context.from_request(req)
+    assert ctx.query("tag") == .Some("a")
+    assert ctx.query_all("tag") == ["a", "b"]
+    assert ctx.query("bad") == .Some("%ZZ")
+    assert ctx.query_or("missing", "fallback") == "fallback"
+}
+
+test "Router.route_group and Router.match_request enable modular dispatch" {
+    let router = Router.new()
+        .route_group("/v1/users", "users", [
+            Route.get("list_users", "/"),
+            Route.get("get_user", "/{id}"),
+        ])
+    router.validate()?
+
+    match router.match_request(Request.new(.GET, "/v1/users/77")) {
+        .Matched(m) => {
+            assert m.route_name == "get_user"
+            assert m.ctx.param("id") == .Some("77")
+            assert !m.is_head_fallback
+        },
+        _ => assert false,
+    }
+    match router.match_request(Request.new(.HEAD, "/v1/users")) {
+        .Matched(m) => {
+            assert m.route_name == "list_users"
+            assert m.is_head_fallback
+        },
+        _ => assert false,
+    }
+    assert router.match_request(Request.new(.DELETE, "/v1/users")) is .MethodNotAllowed { .. }
+    assert router.match_request(Request.new(.GET, "/nope")) is .NotFound { .. }
+}
+
+priv layer LargeTextHandler: Handler {
+    fn handle(req: Request) -> Response {
+        match req.path_only() {
+            "/large" => {
+                let text = ""
+                for _ in 0..40 {
+                    text.push("Plasma is a Blood-native web framework. ")
+                }
+                Response.text(200, text)
+            },
+            "/png" => {
+                let data: Vec<u8> = []
+                for _ in 0..400 {
+                    data.push(0xABu8)
+                }
+                Response.bytes(200, "image/png", data)
+            },
+            _ => Response.text(200, "small"),
+        }
+    }
+}
+
+test "Handler.ETag returns 304 Not Modified and Handler.Compress round-trips gzip" {
+    let etag_cfg = ETagConfig { weak: false }
+    let gzip_cfg = CompressConfig { min_bytes: 128, level: 6 }
+    provide { LargeTextHandler, Handler.ETag(etag_cfg), Handler.Compress(gzip_cfg) } {
+        // Compress large text response and verify real gzip decompression.
+        let r = TestClient.get("/large").header("accept-encoding", "gzip").send()
+        assert r.status() == 200u16
+        assert r.header("content-encoding") == .Some("gzip")
+        assert r.header("vary") == .Some("Accept-Encoding")
+        let etag = r.header("etag") ?? ""
+        assert etag.starts_with("W/\"")
+
+        let inflated = std.compress.gzip.decompress(r.bytes(), 16_384)?
+        let text = std.text.from_utf8_slice(inflated)?
+        assert text.starts_with("Plasma is a Blood-native web framework.")
+        assert text.len() == 1600u64
+
+        // If-None-Match returns 304 with empty body.
+        let not_mod = TestClient.get("/large").header("if-none-match", etag).send()
+        assert not_mod.status() == 304u16
+        assert not_mod.bytes().is_empty()
+
+        // Respect q=0 and skip precompressed image/* MIME types.
+        let no_gz = TestClient.get("/large").header("accept-encoding", "gzip;q=0").send()
+        assert no_gz.header("content-encoding").is_none()
+
+        let png = TestClient.get("/png").header("accept-encoding", "gzip").send()
+        assert png.header("content-encoding").is_none()
+
+        let small = TestClient.get("/small").header("accept-encoding", "gzip").send()
+        assert small.header("content-encoding").is_none()
+    }
+}
+
+test "RFC 6455 Sec-WebSocket-Accept matches section 1.3 vector" {
+    // Official RFC 6455 §1.3 test vector.
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let req = TestClient.get("/ws")
+        .header("Upgrade", "websocket")
+        .header("Connection", "keep-alive, Upgrade")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .build()
+    assert is_websocket_upgrade(req)
+    let hs = ws_handshake_response(req, .Some("chat"))?
+    assert hs.status == 101u16
+    assert hs.header("sec-websocket-accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert hs.header("sec-websocket-protocol") == .Some("chat")
+}
+
+test "ws_decode_frame rejects unmasked client frames, RSV bits, and oversized control frames" {
+    let unmasked = WsMessage.Text("hi").encode_server()
+    assert ws_decode_frame(unmasked.view_of(), 1024, true) is .ProtocolError { code: 1002u16, .. }
+
+    let bad_rsv: Vec<u8> = [0xC1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+    assert ws_decode_frame(bad_rsv, 1024, true) is .ProtocolError { code: 1002u16, .. }
+
+    let big_ping: Vec<u8> = [0x89u8, 0xFEu8, 0u8, 126u8]
+    assert ws_decode_frame(big_ping, 1024, true) is .ProtocolError { code: 1002u16, .. }
+
+    let too_large = WsMessage.Binary([1u8, 2u8, 3u8, 4u8, 5u8]).encode_client([1u8, 2u8, 3u8, 4u8])
+    assert ws_decode_frame(too_large.view_of(), 4, true) is .ProtocolError { code: 1009u16, .. }
+}
+
+test "property: ws frame encode/decode round-trips masked and unmasked binary payloads" {
+    verify.property(.{ seed: 707, trials: 120 }) { mut t =>
+        let plen = t.pick(300)
+        let payload: Vec<u8> = []
+        for _ in 0..plen {
+            payload.push(t.pick(256).to_u8())
+        }
+        let masked = t.pick(2) == 1
+        let mask_key: [u8; 4] = [
+            t.pick(256).to_u8(),
+            t.pick(256).to_u8(),
+            t.pick(256).to_u8(),
+            t.pick(256).to_u8(),
+        ]
+        let frame = WsFrame { fin: true, opcode: .Binary, masked, mask_key, payload: payload.clone() }
+        let wire = ws_encode_frame(frame)
+        match ws_decode_frame(wire.view_of(), 1024, false) {
+            .Frame { frame: got, consumed } => {
+                consumed == wire.len()
+                    && got.fin
+                    && got.opcode == .Binary
+                    && got.payload == payload
+            },
+            _ => false,
+        }
+    }
+}
+
+@tag("fuzz")
+test "fuzz ws_decode_frame never traps on arbitrary byte sequences" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len = t.pick(160)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        raw.push(t.pick(256).to_u8())
+    }
+    let outcome = ws_decode_frame(raw, 4096, true)
+    assert outcome is .Frame { .. } | .Incomplete | .ProtocolError { .. }
+}

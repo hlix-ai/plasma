@@ -17,6 +17,7 @@ pub struct ServerConfig {
     pub read_chunk_bytes: u64 = 8_192,
     pub keep_alive: bool = true,
     pub max_requests_per_conn: u64 = 1_000,
+    pub read_timeout_ms: u64 = 10_000,
     pub keep_alive_idle_ms: u64 = 15_000,
     pub max_concurrency: u64 = 64,
 }
@@ -141,6 +142,7 @@ pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
                         close_after = true
                         break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
                     }
+                    let timed_out = false
                     let got = if served > 0 && unread == 0 && config.keep_alive_idle_ms > 0 {
                         let chunk = try {
                             with_timeout(std.time.millis(config.keep_alive_idle_ms.to_i64())) {
@@ -157,8 +159,31 @@ pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
                             buf.push_bytes(chunk.view_of())
                         }
                         n
+                    } else if config.read_timeout_ms > 0 {
+                        let chunk = try {
+                            with_timeout(std.time.millis(config.read_timeout_ms.to_i64())) {
+                                let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
+                                let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
+                                tmp
+                            }
+                        } catch {
+                            std.tasks.Timeout => {
+                                timed_out = true
+                                std.bytes.Bytes.with_capacity(0)
+                            },
+                            _ => ?,
+                        }
+                        let n = chunk.len()
+                        if n > 0 {
+                            buf.push_bytes(chunk.view_of())
+                        }
+                        n
                     } else {
                         std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
+                    }
+                    if timed_out {
+                        close_after = true
+                        break .Some(plasma.HttpError.custom(408, "request_timeout", "request read timed out").to_response())
                     }
                     if got == 0u64 {
                         if buf.len() == head {
@@ -250,6 +275,105 @@ pub fn serve_n_async(listener: std.os.Fd, max_connections: u64, config: ServerCo
             }
             handles.push(move t)
         }
+        std.Vec.drain_with(move handles) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+priv fn try_set_nonblocking(listener: std.os.Fd) needs { std.sys.Net } {
+    let _ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn sleep_poll() -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(5i64))?
+        true
+    } catch {
+        std.tasks.Cancelled => false,
+    }
+}
+
+/// Accepts and serves HTTP/1.1 persistent keep-alive connections concurrently across a bounded
+/// async worker pool until `stop` becomes `true`, then drains in-flight connections.
+pub fn serve_until_async(listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } {
+    try_set_nonblocking(listener)
+    let workers = worker_count(config)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers {
+            let t = fork {
+                while !stop.load(.Acquire) {
+                    let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => {
+                            if !sleep_poll() { break }
+                            continue
+                        },
+                        std.sys.IoError { .. } => break,
+                    }
+                    let _ok = try {
+                        handle_connection_async(move conn, config)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+            }
+            handles.push(move t)
+        }
+        std.Vec.drain_with(move handles) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+/// Accepts and serves HTTP/1.1 connections concurrently until `signals` delivers a termination
+/// signal (e.g. `SIGINT`/`SIGTERM`), then stops accepting and drains in-flight connections.
+pub fn serve_on_signals(listener: std.os.Fd, signals: std.sys.SignalWatcher, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
+    try_set_nonblocking(listener)
+    let stop = std.sync.Atomic.new(false)
+    let workers = worker_count(config)
+    scope {
+        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers {
+            let t = fork {
+                while !stop.load(.Acquire) {
+                    let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => {
+                            if !sleep_poll() { break }
+                            continue
+                        },
+                        std.sys.IoError { .. } => break,
+                    }
+                    let _ok = try {
+                        handle_connection_async(move conn, config)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+            }
+            handles.push(move t)
+        }
+        while !stop.load(.Acquire) {
+            let got = try {
+                std.sys.Signals.wait(signals, .Some(25_000_000u64))?
+            } catch {
+                std.sys.IoError { .. } => break,
+            }
+            if got.is_some() {
+                stop.store(true, .Release)
+                break
+            }
+        }
+        stop.store(true, .Release)
         std.Vec.drain_with(move handles) { move t =>
             std.tasks.Task.join_ok(move t)
         }

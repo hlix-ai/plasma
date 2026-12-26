@@ -52,3 +52,82 @@ test "edge bridge returns 400 on malformed request json" {
         assert status == 400
     }
 }
+
+priv layer EdgeBinaryHandler: plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        plasma.Response.bytes(200, "application/octet-stream", req.raw_bytes())
+    }
+}
+
+test "edge bridge round-trips non-UTF-8 binary bodies via base64" {
+    let raw: Vec<u8> = [0x00u8, 0xFFu8, 0xFEu8, 0x80u8, 0x42u8]
+    let req_env = RequestEnvelope {
+        method: .POST,
+        path: "/echo-bytes",
+        body_base64: .Some(std.enc.base64_str(raw, .Standard)),
+    }
+    provide { EdgeBinaryHandler, EdgeSink.Memory } {
+        let status = handle_json_request(std.json.encode(req_env))
+        assert status == 200u16
+        let .Some(resp_raw) = EdgeSink.Read.response_payload() else {
+            assert false
+            return
+        }
+        let resp_env = std.json.decode<ResponseEnvelope>(resp_raw)?
+        let .Some(b64) = resp_env.body_base64 else {
+            assert false
+            return
+        }
+        let got = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?
+        assert got == raw
+    }
+}
+
+test "edge bridge HostKv.Memory resolves keys offline" {
+    let entries: Map<str, str> = Map.new()
+    entries.insert("greeting", "hello-edge")
+    provide { HostKv.Memory(entries) } {
+        assert HostKv.get("greeting") == .Some("hello-edge")
+        assert HostKv.get("missing").is_none()
+    }
+}
+
+test "edge bridge handles Hibernating WebSocket connect, text, binary, ping, and close" {
+    let req = plasma.Request.new(.GET, "/ws")
+    provide { plasma.WsHandler.Echo } {
+        let conn = std.json.decode<WsActionsEnvelope>(handle_ws_event_json(std.json.encode(WsEventEnvelope {
+            kind: "connect",
+            request: req.clone(),
+        })))?
+        assert conn.accepted
+        assert conn.status == 101u16
+
+        let txt = std.json.decode<WsActionsEnvelope>(handle_ws_event_json(std.json.encode(WsEventEnvelope {
+            kind: "text",
+            request: req.clone(),
+            text: .Some("ping-text"),
+        })))?
+        assert txt.actions.len() == 1
+        assert txt.actions[0].kind == "text"
+        assert txt.actions[0].text == .Some("ping-text")
+
+        let bin_raw: Vec<u8> = [0x00u8, 0xFFu8, 0x7Fu8]
+        let bin_b64 = std.enc.base64_str(bin_raw, .Standard)
+        let bin = std.json.decode<WsActionsEnvelope>(handle_ws_event_json(std.json.encode(WsEventEnvelope {
+            kind: "binary",
+            request: req.clone(),
+            bytes_base64: .Some(bin_b64.clone()),
+        })))?
+        assert bin.actions.len() == 1
+        assert bin.actions[0].kind == "binary"
+        assert bin.actions[0].bytes_base64 == .Some(bin_b64)
+
+        let closed = std.json.decode<WsActionsEnvelope>(handle_ws_event_json(std.json.encode(WsEventEnvelope {
+            kind: "close",
+            request: req,
+            code: 1000u16,
+            reason: "done",
+        })))?
+        assert closed.actions.is_empty()
+    }
+}

@@ -2,17 +2,21 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
 
-import { createPlasmaWorker } from "../runtime.mjs";
+import { createPlasmaHibernatingDO, createPlasmaWorker } from "../runtime.mjs";
 
-async function loadWorker(t) {
+async function loadWasmModule(t) {
   const wasmPath = process.env.BLOOD_WASM_PATH;
   if (!wasmPath) {
     t.skip("BLOOD_WASM_PATH not set");
     return null;
   }
   const bytes = await readFile(wasmPath);
-  const mod = await WebAssembly.compile(bytes);
-  return createPlasmaWorker(mod);
+  return WebAssembly.compile(bytes);
+}
+
+async function loadWorker(t) {
+  const mod = await loadWasmModule(t);
+  return mod ? createPlasmaWorker(mod) : null;
 }
 
 describe("Plasma Cloudflare Workers Wasm runtime", () => {
@@ -107,5 +111,66 @@ describe("Plasma Cloudflare Workers Wasm runtime", () => {
     const sseText = await events.text();
     assert.match(sseText, /id: 1\nevent: edge\ndata: hello\n\n/);
     assert.match(sseText, /id: 2\nevent: edge\ndata: world\n\n/);
+  });
+
+  it("round-trips binary bodies, async JSPI KV bindings, and Hibernating WebSocket DO events", async (t) => {
+    const mod = await loadWasmModule(t);
+    if (!mod) return;
+    const worker = createPlasmaWorker(mod);
+
+    // Exact non-UTF-8 binary round-trip via base64 envelope
+    const raw = new Uint8Array([0x00, 0xff, 0xfe, 0x80, 0x89, 0x50, 0x4e, 0x47]);
+    const binRes = await worker.fetch(
+      new Request("https://edge.example/echo-bytes", {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: raw,
+      })
+    );
+    assert.equal(binRes.status, 200);
+    assert.deepEqual(new Uint8Array(await binRes.arrayBuffer()), raw);
+
+    // Async JSPI host KV binding
+    const env = {
+      KV: {
+        async get(key) {
+          await Promise.resolve();
+          return key === "greeting" ? "hello-jspi" : null;
+        },
+      },
+    };
+    const kvHit = await worker.fetch(new Request("https://edge.example/kv/greeting"), env);
+    assert.equal(kvHit.status, 200);
+    assert.deepEqual(await kvHit.json(), { key: "greeting", value: "hello-jspi" });
+
+    const kvMiss = await worker.fetch(new Request("https://edge.example/kv/unknown"), env);
+    assert.equal(kvMiss.status, 404);
+
+    // Hibernating WebSocket Durable Object bridge
+    const DoClass = createPlasmaHibernatingDO(mod);
+    const doInstance = new DoClass({}, env);
+    const sent = [];
+    const fakeWs = {
+      deserializeAttachment: () => ({
+        method: "GET",
+        path: "/ws",
+        headers: [],
+        body: "",
+      }),
+      send: (msg) => sent.push(msg),
+      close: (code, reason) => sent.push({ closed: true, code, reason }),
+    };
+    const upgrade = await doInstance.fetch(new Request("https://edge.example/ws"));
+    assert.equal(upgrade.status, 200);
+    assert.equal(upgrade.headers.get("x-plasma-ws-status"), "101");
+    const upgradeJson = await upgrade.json();
+    assert.equal(upgradeJson.accepted, true);
+    assert.equal(upgradeJson.status, 101);
+
+    await doInstance.webSocketMessage(fakeWs, "hello-hibernating");
+    await doInstance.webSocketMessage(fakeWs, new Uint8Array([0x00, 0xff, 0x7f]).buffer);
+    await doInstance.webSocketClose(fakeWs, 1000, "bye");
+    assert.equal(sent[0], "hello-hibernating");
+    assert.deepEqual(sent[1], new Uint8Array([0x00, 0xff, 0x7f]));
   });
 });

@@ -79,6 +79,16 @@ priv fn app_router() -> plasma.Router {
                 .summary("Chunked NDJSON stream")
                 .response_schema(200, "application/x-ndjson", plasma.JsonSchema.string(), "NDJSON stream")
         )
+        .route(
+            plasma.Route.post("echo_bytes", "/echo-bytes")
+                .summary("Binary-safe raw byte echo")
+                .response_schema(200, "application/octet-stream", plasma.JsonSchema.string(), "Echoed raw bytes")
+        )
+        .route(
+            plasma.Route.get("large", "/large")
+                .summary("Compressible and ETag-cached text payload")
+                .response_schema(200, "text/plain", plasma.JsonSchema.string(), "Repeated text payload")
+        )
 }
 
 priv layer ServerAppHandler: plasma.Handler {
@@ -105,6 +115,18 @@ priv layer ServerAppHandler: plasma.Handler {
                         s.write_json_line(ItemCreated { id: 2, name: "two", qty: 2 })
                         s.finish()
                     },
+                    "echo_bytes" => {
+                        let raw = plasma.RawBody.bytes(ctx)
+                        let ct = ctx.req.header("content-type") ?? "application/octet-stream"
+                        plasma.Response.bytes(200, ct, raw)
+                    },
+                    "large" => {
+                        let text = ""
+                        for _ in 0..40 {
+                            text.push("Plasma is a Blood-native web framework. ")
+                        }
+                        plasma.Response.text(200, text)
+                    },
                     _ => plasma.Response.not_found("route not found"),
                 }
             }
@@ -127,16 +149,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
     let req_id_cfg = plasma.RequestIdConfig {}
     let cors_cfg = plasma.CorsConfig {}
     let err_cfg = plasma.ErrorConfig {}
+    let etag_cfg = plasma.ETagConfig { weak: true }
+    let gzip_cfg = plasma.CompressConfig { min_bytes: 128, level: 6 }
 
     provide {
         plasma.RequestIdGen.Counter("http"),
         ServerAppHandler,
+        plasma.WsHandler.Echo,
+        plasma.Handler.ETag(etag_cfg),
+        plasma.Handler.Compress(gzip_cfg),
         plasma.Handler.RequestId(req_id_cfg),
         plasma.Handler.Cors(cors_cfg),
         plasma.Handler.SecurityHeaders(sec_cfg),
         plasma.Handler.ErrorHandler(err_cfg),
     } {
-        if args.len() >= 3 && args[0] == "--serve-n" {
+        if args.len() >= 3 && (args[0] == "--serve-n" || args[0] == "--serve-ws-n") {
+            let is_ws = args[0] == "--serve-ws-n"
             let count = (try std.num.parse_u64(args[1])).ok() ?? 1u64
             let port_u64 = (try std.num.parse_u64(args[2])).ok() ?? 0u64
             let port = port_u64.to_u16()
@@ -163,13 +191,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
                 keep_alive: false,
                 max_requests_per_conn: 1,
             }
-            try {
-                plasma.serve.serve_n(listener, count, cfg)?
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("serve_n failed: $err")
-                    return 1u8
-                },
+            if is_ws {
+                try {
+                    plasma.serve.serve_n_ws(listener, count, cfg)?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("serve_n_ws failed: $err")
+                        return 1u8
+                    },
+                }
+            } else {
+                try {
+                    plasma.serve.serve_n(listener, count, cfg)?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("serve_n failed: $err")
+                        return 1u8
+                    },
+                }
             }
             return 0u8
         }

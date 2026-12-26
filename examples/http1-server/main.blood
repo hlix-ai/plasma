@@ -89,6 +89,11 @@ priv fn app_router() -> plasma.Router {
                 .summary("Compressible and ETag-cached text payload")
                 .response_schema(200, "text/plain", plasma.JsonSchema.string(), "Repeated text payload")
         )
+        .route(
+            plasma.Route.get("bin_stream", "/bin-stream")
+                .summary("Incremental binary chunked stream")
+                .response_binary(200, "application/octet-stream", "Streamed raw bytes")
+        )
 }
 
 priv layer ServerAppHandler: plasma.Handler {
@@ -126,6 +131,12 @@ priv layer ServerAppHandler: plasma.Handler {
                             text.push("Plasma is a Blood-native web framework. ")
                         }
                         plasma.Response.text(200, text)
+                    },
+                    "bin_stream" => {
+                        let s = plasma.ChunkStream.new("application/octet-stream")
+                        s.write_bytes([0x00u8, 0xFFu8])
+                        s.write_bytes([0xFEu8, 0x80u8, 0x42u8])
+                        s.finish()
                     },
                     _ => plasma.Response.not_found("route not found"),
                 }

@@ -133,6 +133,41 @@ pub fn Route.form_body(move r: Route, move schema: JsonSchema, description: str)
     }
 }
 
+/// Declares a `multipart/form-data` request body.
+pub fn Route.multipart_body(move r: Route, move schema: JsonSchema, description: str) -> Route {
+    Route {
+        spec: OperationSpec {
+            request_body: .Some(RequestBodySpec {
+                content_type: "multipart/form-data",
+                schema: move schema,
+                required: true,
+                description: description.clone(),
+            }),
+            ..r.spec
+        },
+    }
+}
+
+/// Declares a raw binary request body with the given `content_type`.
+pub fn Route.binary_body(move r: Route, content_type: str, description: str) -> Route {
+    Route {
+        spec: OperationSpec {
+            request_body: .Some(RequestBodySpec {
+                content_type: content_type.clone(),
+                schema: JsonSchema.string().with_format("binary"),
+                required: true,
+                description: description.clone(),
+            }),
+            ..r.spec
+        },
+    }
+}
+
+/// Declares a binary response with `status` and `content_type`.
+pub fn Route.response_binary(move r: Route, status: u16, content_type: str, description: str) -> Route {
+    r.response_schema(status, content_type, JsonSchema.string().with_format("binary"), description)
+}
+
 /// Declares a typed JSON response derived from `T: Schema`.
 pub fn Route.response_typed<T: Schema>(move r: Route, status: u16, description: str) -> Route {
     r.response_schema(status, "application/json", T.json_schema(), description)

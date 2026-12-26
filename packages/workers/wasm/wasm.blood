@@ -9,6 +9,10 @@ pub shareable extern service Js {
     fn now_ms() -> u64 = "plasma_now_ms";
     fn kv_get_len(key: [u8]) -> i32 = "plasma_kv_get_len";
     fn kv_get_take(mut dst: [u8]) = "plasma_kv_get_take";
+    fn kv_put(key: [u8], value: [u8]) = "plasma_kv_put";
+    fn kv_delete(key: [u8]) = "plasma_kv_delete";
+    fn fetch_len(req_json: [u8]) -> i32 = "plasma_fetch_len";
+    fn fetch_take(mut dst: [u8]) = "plasma_fetch_take";
 }
 
 /// Adapts `Js` host callbacks to `plasma.workers.EdgeSink`.
@@ -28,7 +32,7 @@ priv layer JsClock: plasma.Clock needs { Js } {
     }
 }
 
-/// Adapts async JSPI `Js.kv_get_len`/`Js.kv_get_take` to `plasma.workers.HostKv`.
+/// Adapts async JSPI KV bindings to `plasma.workers.HostKv`.
 priv layer JsHostKv: plasma.workers.HostKv needs { Js } {
     fn get(key: str) -> Option<str> {
         let len = Js.kv_get_len(std.bytes.of_str(key))
@@ -37,6 +41,36 @@ priv layer JsHostKv: plasma.workers.HostKv needs { Js } {
         let buf = std.bytes.Bytes.zeroed(len.to_u64())
         Js.kv_get_take(mut buf.slice_mut(0, len.to_u64()))
         (try buf.into_str()).ok()
+    }
+    fn put(key: str, value: str) {
+        Js.kv_put(std.bytes.of_str(key), std.bytes.of_str(value))
+    }
+    fn delete(key: str) {
+        Js.kv_delete(std.bytes.of_str(key))
+    }
+}
+
+/// Adapts async JSPI outbound `fetch` bindings to `plasma.workers.HostFetch`.
+priv layer JsHostFetch: plasma.workers.HostFetch needs { Js } {
+    fn fetch(req: plasma.workers.HostHttpRequest) -> Result<plasma.workers.HostHttpResponse, str> {
+        let payload = std.json.encode(req)
+        let len = Js.fetch_len(std.bytes.of_str(payload))
+        if len < 0i32 {
+            return .Err("host fetch failed")
+        }
+        if len == 0i32 {
+            return .Err("empty host fetch response")
+        }
+        let buf = std.bytes.Bytes.zeroed(len.to_u64())
+        Js.fetch_take(mut buf.slice_mut(0, len.to_u64()))
+        let text = match try { buf.into_str()? } {
+            .Ok(t) => t,
+            .Err(_) => return .Err("host fetch response is not valid UTF-8"),
+        }
+        match try { std.json.decode<plasma.workers.HostHttpResponse>(text)? } {
+            .Ok(resp) => .Ok(resp),
+            .Err(bad) => .Err("invalid host fetch envelope: $bad"),
+        }
     }
 }
 
@@ -177,9 +211,30 @@ priv fn edge_router() -> plasma.Router {
                 .response_typed<KvValueOut>(200, "KV entry")
                 .error_response(404, "Key not found")
         )
+        .route(
+            plasma.Route.put("kv_put", "/kv/{key}")
+                .summary("Store value in async JSPI host KV binding")
+                .tag("edge")
+                .path_param("key", plasma.JsonSchema.string(), "KV key")
+                .response_typed<KvValueOut>(200, "Stored KV entry")
+        )
+        .route(
+            plasma.Route.delete("kv_delete", "/kv/{key}")
+                .summary("Delete value from async JSPI host KV binding")
+                .tag("edge")
+                .path_param("key", plasma.JsonSchema.string(), "KV key")
+                .error_response(204, "Deleted")
+        )
+        .route(
+            plasma.Route.get("proxy", "/proxy")
+                .summary("Fetch an upstream URL via async JSPI HostFetch")
+                .tag("edge")
+                .query_param("url", plasma.JsonSchema.string().with_format("uri"), true, "Target URL")
+                .response_schema(200, "text/plain", plasma.JsonSchema.string(), "Upstream response body")
+        )
 }
 
-priv layer EdgeAppHandler: plasma.Handler needs { plasma.workers.HostKv } {
+priv layer EdgeAppHandler: plasma.Handler needs { plasma.workers.HostKv, plasma.workers.HostFetch } {
     fn handle(req: plasma.Request) -> plasma.Response {
         let router = edge_router()
         provide { plasma.RequestScope(req) } {
@@ -233,6 +288,24 @@ priv layer EdgeAppHandler: plasma.Handler needs { plasma.workers.HostKv } {
                                 .None => plasma.Response.not_found("kv key not found: $key"),
                             }
                         },
+                        "kv_put" => {
+                            let key = plasma.Path.str(ctx, "key")?
+                            let value = plasma.RawBody.text(ctx)
+                            plasma.workers.HostKv.put(key, value)
+                            plasma.Response.json(200, KvValueOut { key, value })
+                        },
+                        "kv_delete" => {
+                            let key = plasma.Path.str(ctx, "key")?
+                            plasma.workers.HostKv.delete(key)
+                            plasma.Response.no_content()
+                        },
+                        "proxy" => {
+                            let url = plasma.Query.str(ctx, "url")?
+                            match plasma.workers.HostFetch.fetch(plasma.workers.HostHttpRequest { url }) {
+                                .Ok(resp) => plasma.Response.text(resp.status, resp.body),
+                                .Err(msg) => plasma.HttpError.custom(502, "bad_gateway", msg).to_response(),
+                            }
+                        },
                         _ => plasma.Response.not_found("unknown route"),
                     }
                 }
@@ -248,10 +321,10 @@ priv fn make_demo_tokens() -> (Map<str, plasma.Principal>, Map<str, plasma.Princ
     (bearer, keys)
 }
 
-priv fn dispatch_edge_json(req_json: str) -> u16 needs { plasma.workers.EdgeSink, plasma.workers.HostKv, plasma.Clock } {
+priv fn dispatch_edge_json(req_json: str) -> u16 needs { plasma.workers.EdgeSink, plasma.workers.HostKv, plasma.workers.HostFetch, plasma.Clock } {
     let (bearer, keys) = make_demo_tokens()
     let auth_cfg = plasma.BearerAuthConfig {
-        public_paths: ["/health", "/events", "/echo-query", "/echo-bytes", "/kv/*", "/items/*", "/openapi.json", "/docs", "/redoc"],
+        public_paths: ["/health", "/events", "/echo-query", "/echo-bytes", "/kv/*", "/proxy", "/items/*", "/openapi.json", "/docs", "/redoc"],
     }
     let cors_cfg = plasma.CorsConfig {}
     let req_id_cfg = plasma.RequestIdConfig {}
@@ -276,7 +349,8 @@ pub fn probe() -> u32 {
     let spec_len = edge_router().openapi_json().len()
     let req_json = std.json.encode(plasma.Request.new(.GET, "/health"))
     let kv: Map<str, str> = Map.new()
-    provide { plasma.workers.EdgeSink.Memory, plasma.workers.HostKv.Memory(kv), plasma.Clock.Fixed(1000) } {
+    let routes: Map<str, plasma.workers.HostHttpResponse> = Map.new()
+    provide { plasma.workers.EdgeSink.Memory, plasma.workers.HostKv.Memory(kv), plasma.workers.HostFetch.Memory(routes), plasma.Clock.Fixed(1000) } {
         let status = dispatch_edge_json(req_json)
         if status == 200u16 { spec_len.to_u32() } else { 0u32 }
     }
@@ -286,7 +360,7 @@ pub fn probe() -> u32 {
 @export("plasma_handle")
 pub fn handle_request(req_bytes: [u8]) -> u32 needs { Js } {
     let raw: Result<str, std.Malformed> = try { std.text.from_utf8_slice(req_bytes)? }
-    provide { JsEdgeSink, JsHostKv, JsClock } {
+    provide { JsEdgeSink, JsHostKv, JsHostFetch, JsClock } {
         match move raw {
             .Ok(text) => dispatch_edge_json(text).to_u32(),
             .Err(_) => {

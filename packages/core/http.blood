@@ -378,6 +378,14 @@ pub fn Request.ext_json<T: std.Json>(req: Request, key: str) -> Option<T> {
     (try std.json.decode<T>(raw)).ok()
 }
 
+/// Pending session mutation emitted on a `Response` and persisted by `Handler.Session`.
+@derive(Eq, Show, std.Json)
+pub enum SessionUpdate {
+    Save(Session),
+    Rotate(Session),
+    Destroy,
+}
+
 /// Plain-value HTTP response supporting buffered, binary, and chunked/SSE bodies.
 @derive(Eq, Show, std.Json)
 pub struct Response {
@@ -386,7 +394,9 @@ pub struct Response {
     pub body: str = "",
     pub body_bytes: Option<Vec<u8>> = .None,
     pub chunks: Vec<str> = [],
+    pub chunks_bytes: Vec<Vec<u8>> = [],
     pub is_stream: bool = false,
+    pub session_update: Option<SessionUpdate> = .None,
 }
 
 /// Builds a 200 plain-text response.
@@ -521,6 +531,21 @@ pub fn Response.with_cookie(move r: Response, cookie: Cookie) -> Response {
 /// Replaces the HTTP status code on `r`.
 pub fn Response.with_status(move r: Response, status: u16) -> Response {
     Response { status, ..r }
+}
+
+/// Marks `session` to be persisted by `Handler.Session` (and `Set-Cookie` emitted if new/changed).
+pub fn Response.with_session(move r: Response, move session: Session) -> Response {
+    Response { session_update: .Some(.Save(move session)), ..r }
+}
+
+/// Marks `session` to be saved under a fresh ID while deleting the prior session (fixation protection).
+pub fn Response.with_rotated_session(move r: Response, move session: Session) -> Response {
+    Response { session_update: .Some(.Rotate(move session)), ..r }
+}
+
+/// Marks the active session to be deleted from `SessionStore` and cleared in the client cookie.
+pub fn Response.with_session_destroyed(move r: Response) -> Response {
+    Response { session_update: .Some(.Destroy), ..r }
 }
 
 /// Returns the first response header matching `name` (ASCII case-insensitive).

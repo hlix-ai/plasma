@@ -29,8 +29,10 @@ pub layer Handler.ErrorHandler(config: ErrorConfig): Handler needs { Handler } {
                 }
                 return redacted
             }
-            if !ct.contains("json") || resp.body.trim().is_empty() {
-                let msg = if resp.body.trim().is_empty() {
+            if !ct.contains("json") || resp.body_len() == 0 {
+                let msg = if resp.body_len() == 0 {
+                    status_reason(resp.status)
+                } else if resp.body.trim().is_empty() {
                     status_reason(resp.status)
                 } else {
                     resp.body.clone()
@@ -57,6 +59,11 @@ pub struct CorsConfig {
     pub expose_headers: str = "x-request-id",
     pub allow_credentials: bool = false,
     pub max_age_secs: Option<u64> = .Some(600),
+}
+
+/// Returns a permissive development CORS config allowing any origin without credentials.
+pub fn CorsConfig.permissive() -> CorsConfig {
+    CorsConfig {}
 }
 
 priv fn match_cors_origin(config: CorsConfig, origin: str) -> Option<str> {
@@ -218,6 +225,11 @@ pub struct BearerAuthConfig {
     pub optional: bool = false,
 }
 
+/// Builds a `BearerAuthConfig` with the specified public path patterns.
+pub fn BearerAuthConfig.with_public(move public_paths: Vec<str>) -> BearerAuthConfig {
+    BearerAuthConfig { public_paths: move public_paths }
+}
+
 /// Authenticates requests once via `Authorization: Bearer <token>` and attaches `Principal`.
 pub layer Handler.BearerAuth(config: BearerAuthConfig): Handler needs { Handler, Auth } {
     fn handle(req: Request) -> Response {
@@ -318,13 +330,18 @@ pub struct SessionConfig {
     pub auto_create: bool = false,
 }
 
-/// Loads/creates server-side sessions using `SessionStore` and attaches `Session` onto `req`.
+/// Loads/creates server-side sessions using `SessionStore`, attaches `Session` onto `req`,
+/// and persists `Response.session_update` (`Save`, `Rotate`, `Destroy`).
 pub layer Handler.Session(config: SessionConfig): Handler needs { Handler, SessionStore, RequestIdGen } {
     fn handle(req: Request) -> Response {
         let cookie_id = req.cookie(config.cookie_name)
-        let loaded: Option<Session> = match cookie_id {
-            .Some(sid) if !sid.is_empty() => SessionStore.load_session(sid),
+        let incoming_id: Option<str> = match cookie_id {
+            .Some(sid) if !sid.is_empty() => .Some(sid.clone()),
             _ => .None,
+        }
+        let loaded: Option<Session> = match incoming_id {
+            .Some(sid) => SessionStore.load_session(sid),
+            .None => .None,
         }
         let active: Option<Session> = match loaded {
             .Some(s) => .Some(Session { is_new: false, ..s }),
@@ -338,6 +355,10 @@ pub layer Handler.Session(config: SessionConfig): Handler needs { Handler, Sessi
                 }
             },
         }
+        let active_id: Option<str> = match active {
+            .Some(s) => .Some(s.id.clone()),
+            .None => .None,
+        }
         let created_id: Option<str> = match active {
             .Some(s) if s.is_new => .Some(s.id.clone()),
             _ => .None,
@@ -347,18 +368,84 @@ pub layer Handler.Session(config: SessionConfig): Handler needs { Handler, Sessi
             .None => req.clone(),
         }
         let resp = Handler.handle(next_req)
-        if created_id is .Some(sid) {
-            resp.with_cookie(Cookie {
-                name: config.cookie_name.clone(),
-                value: sid,
-                path: .Some(config.path.clone()),
-                http_only: config.http_only,
-                secure: config.secure,
-                same_site: .Some(config.same_site),
-                max_age: config.max_age,
-            })
-        } else {
-            resp
+        let update = resp.session_update.clone()
+        let out = Response { session_update: .None, ..resp }
+        match update {
+            .Some(.Save(s)) => {
+                let save_id = if s.id.is_empty() { RequestIdGen.next_id() } else { s.id.clone() }
+                let saved = Session { id: save_id.clone(), is_new: false, dirty: false, ..s }
+                SessionStore.save_session(saved)
+                let needs_cookie = match incoming_id {
+                    .Some(prev) => prev != save_id,
+                    .None => true,
+                }
+                if needs_cookie {
+                    out.with_cookie(Cookie {
+                        name: config.cookie_name.clone(),
+                        value: save_id,
+                        path: .Some(config.path.clone()),
+                        http_only: config.http_only,
+                        secure: config.secure,
+                        same_site: .Some(config.same_site),
+                        max_age: config.max_age,
+                    })
+                } else {
+                    out
+                }
+            },
+            .Some(.Rotate(s)) => {
+                let old_id = active_id ?? (incoming_id ?? "")
+                let new_id = if s.id.is_empty() || s.id == old_id {
+                    RequestIdGen.next_id()
+                } else {
+                    s.id.clone()
+                }
+                if !old_id.is_empty() && old_id != new_id {
+                    SessionStore.delete_session(old_id)
+                }
+                let saved = Session { id: new_id.clone(), is_new: false, dirty: false, ..s }
+                SessionStore.save_session(saved)
+                out.with_cookie(Cookie {
+                    name: config.cookie_name.clone(),
+                    value: new_id,
+                    path: .Some(config.path.clone()),
+                    http_only: config.http_only,
+                    secure: config.secure,
+                    same_site: .Some(config.same_site),
+                    max_age: config.max_age,
+                })
+            },
+            .Some(.Destroy) => {
+                if active_id is .Some(old_id) {
+                    SessionStore.delete_session(old_id)
+                } else if incoming_id is .Some(prev) {
+                    SessionStore.delete_session(prev)
+                }
+                out.with_cookie(Cookie {
+                    name: config.cookie_name.clone(),
+                    value: "",
+                    path: .Some(config.path.clone()),
+                    http_only: config.http_only,
+                    secure: config.secure,
+                    same_site: .Some(config.same_site),
+                    max_age: .Some(0u64),
+                })
+            },
+            .None => {
+                if created_id is .Some(sid) {
+                    out.with_cookie(Cookie {
+                        name: config.cookie_name.clone(),
+                        value: sid,
+                        path: .Some(config.path.clone()),
+                        http_only: config.http_only,
+                        secure: config.secure,
+                        same_site: .Some(config.same_site),
+                        max_age: config.max_age,
+                    })
+                } else {
+                    out
+                }
+            },
         }
     }
 }
@@ -372,6 +459,15 @@ pub struct SecurityHeadersConfig {
     pub content_security_policy: Option<str> = .None,
     pub strict_transport_security: Option<str> = .None,
     pub permissions_policy: Option<str> = .None,
+}
+
+/// Returns a strict production security headers preset including HSTS and CSP.
+pub fn SecurityHeadersConfig.strict() -> SecurityHeadersConfig {
+    SecurityHeadersConfig {
+        content_security_policy: .Some("default-src 'self'"),
+        strict_transport_security: .Some("max-age=63072000; includeSubDomains; preload"),
+        permissions_policy: .Some("geolocation=(), microphone=(), camera=()"),
+    }
 }
 
 /// Applies hardened HTTP security response headers to every response.
@@ -406,6 +502,11 @@ pub struct RateLimitConfig {
     pub max_requests: u64 = 60,
     pub window_ms: u64 = 60_000,
     pub key_header: Option<str> = .None,
+}
+
+/// Builds a fixed-window rate-limit configuration allowing `max_requests` per 60 seconds.
+pub fn RateLimitConfig.per_minute(max_requests: u64) -> RateLimitConfig {
+    RateLimitConfig { max_requests, window_ms: 60_000 }
 }
 
 @derive(Copy)
@@ -701,5 +802,150 @@ pub layer Handler.Compress(config: CompressConfig): Handler needs { Handler } {
             .with_header("content-encoding", "gzip")
         let out2 = append_vary(move out, "Accept-Encoding")
         weaken_etag_if_strong(move out2)
+    }
+}
+
+/// Configuration for `Handler.BodyLimit`.
+@derive(Copy, Eq, Show)
+pub struct BodyLimitConfig {
+    pub max_bytes: u64 = 1_048_576,
+}
+
+/// Rejects requests whose raw body exceeds `config.max_bytes` with `413 Payload Too Large`.
+pub layer Handler.BodyLimit(config: BodyLimitConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        if req.raw_bytes().len() > config.max_bytes {
+            return HttpError.payload_too_large("request body exceeds ${config.max_bytes} bytes").to_response()
+        }
+        Handler.handle(req)
+    }
+}
+
+/// Computes lowercase hex HMAC-SHA256 of `payload` keyed by `secret`.
+pub fn sign_hmac_sha256_hex(secret: str, payload: [u8]) -> str {
+    let mac: [u8; 32] = std.crypto.hmac_sha256(std.bytes.of_str(secret), payload)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        out.push_hex(mac[i].to_u64(), 2, .Lower)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Verifies a hex-encoded HMAC-SHA256 signature in constant time (`std.crypto.ct_eq`).
+pub fn verify_hmac_sha256_hex(secret: str, payload: [u8], signature_hex: str) -> bool {
+    if secret.is_empty() { return false }
+    let expected = sign_hmac_sha256_hex(secret, payload)
+    let provided = ascii_lower(signature_hex.trim())
+    std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(provided))
+}
+
+/// Configuration for `Handler.HmacAuth`.
+@derive(Eq, Show)
+pub struct HmacAuthConfig {
+    pub header_name: str = "x-signature-256",
+    pub signature_prefix: str = "sha256=",
+    pub secret: str,
+    pub max_body_bytes: u64 = 32_768,
+    pub public_paths: Vec<str> = [],
+}
+
+/// Verifies HMAC-SHA256 webhook signatures in constant time with a bounded body cap.
+pub layer Handler.HmacAuth(config: HmacAuthConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        if path_is_public(req.path_only(), config.public_paths) {
+            return Handler.handle(req)
+        }
+        let body = req.raw_bytes()
+        if body.len() > config.max_body_bytes {
+            return HttpError.payload_too_large("signed webhook body exceeds ${config.max_body_bytes} bytes").to_response()
+        }
+        let .Some(raw_sig) = req.header(config.header_name) else {
+            return HttpError.unauthorized("missing webhook signature header").to_response()
+        }
+        let trimmed = raw_sig.trim()
+        let sig = if !config.signature_prefix.is_empty() {
+            let p_low = ascii_lower(config.signature_prefix)
+            if !ascii_lower(trimmed).starts_with(p_low) {
+                return HttpError.unauthorized("invalid webhook signature prefix").to_response()
+            }
+            slice_from(trimmed, config.signature_prefix.len())
+        } else {
+            trimmed
+        }
+        if !verify_hmac_sha256_hex(config.secret, body, sig) {
+            return HttpError.unauthorized("invalid webhook signature").to_response()
+        }
+        Handler.handle(req)
+    }
+}
+
+/// Configuration for double-submit cookie `Handler.Csrf`.
+@derive(Eq, Show)
+pub struct CsrfConfig {
+    pub cookie_name: str = "plasma_csrf",
+    pub header_name: str = "x-csrf-token",
+    pub exempt_paths: Vec<str> = [],
+}
+
+/// Double-submit cookie CSRF protection for mutating HTTP methods (`POST`/`PUT`/`PATCH`/`DELETE`).
+pub layer Handler.Csrf(config: CsrfConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        match req.method {
+            .GET | .HEAD | .OPTIONS => return Handler.handle(req),
+            _ => {},
+        }
+        if path_is_public(req.path_only(), config.exempt_paths) {
+            return Handler.handle(req)
+        }
+        let .Some(cookie_tok) = req.cookie(config.cookie_name) else {
+            return HttpError.forbidden("missing CSRF cookie").to_response()
+        }
+        let .Some(header_tok) = req.header(config.header_name) else {
+            return HttpError.forbidden("missing CSRF header").to_response()
+        }
+        let ct = cookie_tok.trim()
+        let ht = header_tok.trim()
+        if ct.is_empty() || ht.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(ct), std.bytes.of_str(ht)) {
+            return HttpError.forbidden("invalid CSRF token").to_response()
+        }
+        Handler.handle(req)
+    }
+}
+
+/// Configuration for `Handler.TrustedProxy`.
+@derive(Eq, Show)
+pub struct TrustedProxyConfig {
+    pub trust_proxy: bool = true,
+    pub headers: Vec<str> = ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"],
+}
+
+priv fn extract_proxy_ip(req: Request, headers: [str]) -> Option<str> {
+    for hname in headers {
+        if req.header(hname) is .Some(raw) {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { continue }
+            if ascii_lower(hname) == "x-forwarded-for" {
+                for part in trimmed.split(",") {
+                    let ip = part.trim()
+                    if !ip.is_empty() { return .Some(ip) }
+                }
+            } else {
+                return .Some(trimmed)
+            }
+        }
+    }
+    .None
+}
+
+/// Populates `Request.client_ip` from configured reverse-proxy headers when empty.
+pub layer Handler.TrustedProxy(config: TrustedProxyConfig): Handler needs { Handler } {
+    fn handle(req: Request) -> Response {
+        if !config.trust_proxy || !req.client_ip.is_empty() {
+            return Handler.handle(req)
+        }
+        match extract_proxy_ip(req, config.headers) {
+            .Some(ip) => Handler.handle(Request { client_ip: ip, ..req.clone() }),
+            .None => Handler.handle(req),
+        }
     }
 }

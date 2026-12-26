@@ -166,3 +166,89 @@ test "ServerConfig read_timeout_ms defaults positive and 408 reason is defined" 
     assert cfg.read_timeout_ms > 0u64
     assert plasma.status_reason(408u16) == "Request Timeout"
 }
+
+test "http1 handles Expect: 100-continue and rejects oversized Expect early with 413" {
+    let exp_req = "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n"
+    assert request_expects_continue(std.bytes.of_str(exp_req).view_of()) == .Some(5u64)
+
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        BinaryEchoHandler,
+    } {
+        let listener = listen_localhost(8092)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8092), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let big_exp = "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9999\r\nExpect: 100-continue\r\n\r\n"
+        std.sys.Net.send(client, std.bytes.of_str(big_exp))?
+        let conn = std.sys.Net.accept(listener)?
+        handle_connection_with_config(move conn, ServerConfig { port: 8092, max_request_bytes: 16, keep_alive: false })?
+        let rx = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 512)?
+        let reply = rx.to_str()?
+        assert reply.starts_with("HTTP/1.1 413 ")
+    }
+}
+
+test "LiveSseWriter streams chunked SSE frames incrementally over simulated socket" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+    } {
+        let listener = listen_localhost(8093)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8093), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let conn = std.sys.Net.accept(listener)?
+        {
+            let writer = LiveSseWriter.begin(move conn, 200u16, [])?
+            defer writer.close()
+            writer.send_comment("keep-alive")?
+            writer.send_event(plasma.sse_event("tick", "one"))?
+        }
+
+        let rx = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 1024)?
+        let wire = rx.to_str()?
+        assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+        assert wire.contains("transfer-encoding: chunked\r\n")
+        assert wire.contains(": keep-alive\n\n")
+        assert wire.contains("event: tick\ndata: one\n\n")
+        assert wire.ends_with("0\r\n\r\n")
+    }
+}
+
+test "http1 serve_on_signals_ws exits cleanly when signal is injected" {
+    let bearer: Map<str, plasma.Principal> = Map.new()
+    let keys: Map<str, plasma.Principal> = Map.new()
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        std.sys.Signals.Test,
+        std.tasks.PoolTasks,
+        plasma.Auth.StaticTokens(bearer, keys),
+        BinaryEchoHandler,
+        plasma.WsHandler.Echo,
+        plasma.WsHandler.BearerAuth(plasma.BearerAuthConfig {}),
+    } {
+        let listener = listen_localhost(8094)?
+        defer std.sys.Net.close_quiet(move listener)
+        let signals = std.sys.Signals.open([.Int])?
+        std.sys.Signals.Test.inject(.Int)
+        serve_on_signals_ws(listener, signals, ServerConfig { port: 8094, max_concurrency: 2 })
+        let _closed = try {
+            std.sys.Signals.close(move signals)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert std.sys.Signals.Test.open_count() == 0u64
+    }
+}

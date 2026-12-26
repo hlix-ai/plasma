@@ -130,21 +130,65 @@ describe("Plasma Cloudflare Workers Wasm runtime", () => {
     assert.equal(binRes.status, 200);
     assert.deepEqual(new Uint8Array(await binRes.arrayBuffer()), raw);
 
-    // Async JSPI host KV binding
+    // Async JSPI host KV binding (get, put, delete) and outbound HostFetch proxy
+    const kvMap = new Map([["greeting", "hello-jspi"]]);
     const env = {
       KV: {
         async get(key) {
           await Promise.resolve();
-          return key === "greeting" ? "hello-jspi" : null;
+          return kvMap.get(key) ?? null;
+        },
+        async put(key, value) {
+          await Promise.resolve();
+          kvMap.set(key, value);
+        },
+        async delete(key) {
+          await Promise.resolve();
+          kvMap.delete(key);
         },
       },
     };
-    const kvHit = await worker.fetch(new Request("https://edge.example/kv/greeting"), env);
+    const kvWorker = createPlasmaWorker(mod, {
+      fetchImpl: async (url) => new Response(`proxied:${url}`, { status: 200 }),
+    });
+    const kvHit = await kvWorker.fetch(new Request("https://edge.example/kv/greeting"), env);
     assert.equal(kvHit.status, 200);
     assert.deepEqual(await kvHit.json(), { key: "greeting", value: "hello-jspi" });
 
-    const kvMiss = await worker.fetch(new Request("https://edge.example/kv/unknown"), env);
+    const kvPut = await kvWorker.fetch(
+      new Request("https://edge.example/kv/note", { method: "PUT", body: "saved" }),
+      env
+    );
+    assert.equal(kvPut.status, 200);
+    assert.equal(kvMap.get("note"), "saved");
+
+    const kvDel = await kvWorker.fetch(
+      new Request("https://edge.example/kv/note", { method: "DELETE" }),
+      env
+    );
+    assert.equal(kvDel.status, 204);
+    assert.equal(kvMap.has("note"), false);
+
+    const kvMiss = await kvWorker.fetch(new Request("https://edge.example/kv/unknown"), env);
     assert.equal(kvMiss.status, 404);
+
+    const proxy = await kvWorker.fetch(
+      new Request("https://edge.example/proxy?url=https%3A%2F%2Fupstream.example%2Fok"),
+      env
+    );
+    assert.equal(proxy.status, 200);
+    assert.equal(await proxy.text(), "proxied:https://upstream.example/ok");
+
+    let cronFired = false;
+    const cronWorker = createPlasmaWorker(mod, {
+      onScheduled: async () => {
+        cronFired = true;
+      },
+    });
+    await cronWorker.scheduled({ scheduledTime: 1234, cron: "*/5 * * * *" }, env, {
+      waitUntil: () => {},
+    });
+    assert.equal(cronFired, true);
 
     // Hibernating WebSocket Durable Object bridge
     const DoClass = createPlasmaHibernatingDO(mod);

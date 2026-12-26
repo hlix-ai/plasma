@@ -1,0 +1,201 @@
+/// Tests for production middleware (Session Save/Rotate/Destroy, CSRF, HMAC-SHA256,
+/// BodyLimit, TrustedProxy), schema format checks, f64 extractors, and WS auth/subprotocols.
+namespace plasma
+
+priv layer SessionActionHandler: Handler {
+    fn handle(req: Request) -> Response {
+        provide { RequestScope(req) } {
+            match req.path_only() {
+                "/login" => {
+                    let s = Session.new("")
+                    s.set("user", "alice")
+                    Response.ok("logged-in").with_session(move s)
+                },
+                "/rotate" => {
+                    let s = CurrentSession.session() ?? Session.new("")
+                    s.set("user", "alice-elevated")
+                    Response.ok("rotated").with_rotated_session(move s)
+                },
+                "/logout" => Response.no_content().with_session_destroyed(),
+                "/me" => {
+                    let u = CurrentSession.session_get("user") ?? "anon"
+                    Response.ok(u)
+                },
+                _ => Response.not_found("missing"),
+            }
+        }
+    }
+}
+
+test "Handler.Session persists Save, Rotate (fixation protection), and Destroy" {
+    let sess_cfg = SessionConfig { cookie_name: "sid", auto_create: false }
+    provide { RequestIdGen.Counter("sess"), SessionStore.Memory, SessionActionHandler, Handler.Session(sess_cfg) } {
+        let login = TestClient.post("/login").send()
+        assert login.status() == 200u16
+        assert login.response.session_update.is_none()
+        let cookies = login.set_cookies()
+        assert cookies.len() == 1
+        assert cookies[0].starts_with("sid=sess-1;")
+
+        let me1 = TestClient.get("/me").cookie("sid", "sess-1").send()
+        assert me1.body() == "alice"
+
+        let rot = TestClient.post("/rotate").cookie("sid", "sess-1").send()
+        assert rot.status() == 200u16
+        let rot_cookies = rot.set_cookies()
+        assert rot_cookies.len() == 1
+        assert rot_cookies[0].starts_with("sid=sess-2;")
+
+        // Old session ID must be deleted after rotation.
+        let old_me = TestClient.get("/me").cookie("sid", "sess-1").send()
+        assert old_me.body() == "anon"
+        let new_me = TestClient.get("/me").cookie("sid", "sess-2").send()
+        assert new_me.body() == "alice-elevated"
+
+        // Destroy clears cookie (Max-Age=0) and deletes backing session.
+        let logout = TestClient.post("/logout").cookie("sid", "sess-2").send()
+        assert logout.status() == 204u16
+        assert logout.set_cookies()[0].contains("Max-Age=0")
+        let after = TestClient.get("/me").cookie("sid", "sess-2").send()
+        assert after.body() == "anon"
+    }
+}
+
+priv layer EchoIpHandler: Handler {
+    fn handle(req: Request) -> Response {
+        Response.ok(req.client_ip)
+    }
+}
+
+test "Handler.BodyLimit, Handler.HmacAuth, Handler.Csrf, and Handler.TrustedProxy" {
+    let secret = "whsec_test_123"
+    let payload = r#"{"event":"paid"}"#
+    let valid_sig = sign_hmac_sha256_hex(secret, std.bytes.of_str(payload))
+    assert verify_hmac_sha256_hex(secret, std.bytes.of_str(payload), valid_sig)
+    assert !verify_hmac_sha256_hex(secret, std.bytes.of_str(payload), "deadbeef")
+    assert !verify_hmac_sha256_hex("", std.bytes.of_str(payload), valid_sig)
+
+    let hmac_cfg = HmacAuthConfig { secret, max_body_bytes: 64 }
+    provide { EchoIpHandler, Handler.HmacAuth(hmac_cfg) } {
+        let missing = TestClient.post("/hook").raw_json(payload).send()
+        assert missing.status() == 401u16
+
+        let bad = TestClient.post("/hook").raw_json(payload).header("x-signature-256", "sha256=0000").send()
+        assert bad.status() == 401u16
+
+        let ok = TestClient.post("/hook").raw_json(payload).header("x-signature-256", "sha256=$valid_sig").send()
+        assert ok.status() == 200u16
+
+        let big = TestClient.post("/hook").body("0123456789012345678901234567890123456789012345678901234567890123456789").send()
+        assert big.status() == 413u16
+    }
+
+    let csrf_cfg = CsrfConfig { exempt_paths: ["/webhook"] }
+    provide { EchoIpHandler, Handler.Csrf(csrf_cfg) } {
+        assert TestClient.get("/form").send().status() == 200u16
+        assert TestClient.post("/webhook").send().status() == 200u16
+        assert TestClient.post("/submit").send().status() == 403u16
+        assert TestClient.post("/submit").cookie("plasma_csrf", "abc").header("x-csrf-token", "xyz").send().status() == 403u16
+        assert TestClient.post("/submit").cookie("plasma_csrf", "abc").header("x-csrf-token", "abc").send().status() == 200u16
+    }
+
+    provide { EchoIpHandler, Handler.BodyLimit(BodyLimitConfig { max_bytes: 4 }) } {
+        assert TestClient.post("/x").body("1234").send().status() == 200u16
+        assert TestClient.post("/x").body("12345").send().status() == 413u16
+    }
+
+    provide { EchoIpHandler, Handler.TrustedProxy(TrustedProxyConfig {}) } {
+        let proxied = TestClient.get("/ip").header("x-forwarded-for", "203.0.113.10, 10.0.0.1").send()
+        assert proxied.body() == "203.0.113.10"
+        let cf = TestClient.get("/ip").header("cf-connecting-ip", "198.51.100.7").header("x-forwarded-for", "1.2.3.4").send()
+        assert cf.body() == "198.51.100.7"
+    }
+}
+
+test "JsonSchema validates email, uuid, date, and uri formats" {
+    let email_schema = JsonSchema.string().with_format("email")
+    let issues: Vec<ValidationIssue> = []
+    validate_json_schema(.Str("alice@example.com"), email_schema, ["body", "email"], mut issues)
+    assert issues.is_empty()
+    validate_json_schema(.Str("not-an-email"), email_schema, ["body", "email"], mut issues)
+    assert issues.len() == 1
+
+    let uuid_schema = JsonSchema.string().with_format("uuid")
+    let u_issues: Vec<ValidationIssue> = []
+    validate_json_schema(.Str("550e8400-e29b-41d4-a716-446655440000"), uuid_schema, ["body", "id"], mut u_issues)
+    assert u_issues.is_empty()
+    validate_json_schema(.Str("bad-uuid"), uuid_schema, ["body", "id"], mut u_issues)
+    assert u_issues.len() == 1
+
+    let date_schema = JsonSchema.string().with_format("date")
+    let d_issues: Vec<ValidationIssue> = []
+    validate_json_schema(.Str("2026-12-26"), date_schema, ["body", "date"], mut d_issues)
+    assert d_issues.is_empty()
+    validate_json_schema(.Str("2026-13-40"), date_schema, ["body", "date"], mut d_issues)
+    assert d_issues.len() == 1
+
+    let uri_schema = JsonSchema.string().with_format("uri")
+    let r_issues: Vec<ValidationIssue> = []
+    validate_json_schema(.Str("https://plasma.hlix.ai/docs"), uri_schema, ["body", "url"], mut r_issues)
+    assert r_issues.is_empty()
+    validate_json_schema(.Str("ftp://invalid"), uri_schema, ["body", "url"], mut r_issues)
+    assert r_issues.len() == 1
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OptPayload {
+    name: str,
+}
+
+test "f64 extractors, param helpers, Json.extract_optional, Header.accepts, and binary ChunkStream" {
+    let req = TestClient.get("/calc?ratio=2.5")
+        .header("accept", "text/html, application/json;q=0.9, image/png;q=0")
+        .build()
+    let ctx = Context { req, params: [PathEntry { name: "id", value: "42" }, PathEntry { name: "scale", value: "1.5" }] }
+    assert ctx.param_u64("id") == .Some(42u64)
+    assert ctx.param_or("missing", "def") == "def"
+    assert Path.f64(ctx, "scale")? == 1.5
+    assert Query.f64(ctx, "ratio")? == 2.5
+    assert Query.f64_or(ctx, "absent", 9.0)? == 9.0
+    assert Header.accepts(ctx, "application/json")
+    assert !Header.accepts(ctx, "image/png")
+    assert Json.extract_optional<OptPayload>(ctx)?.is_none()
+
+    let cs = ChunkStream.new("application/octet-stream")
+    cs.write_bytes([0x00u8, 0xFFu8, 0xFEu8])
+    let streamed = cs.finish()
+    assert streamed.is_stream
+    assert streamed.chunks_bytes.len() == 1
+    assert streamed.chunks_bytes[0] == [0x00u8, 0xFFu8, 0xFEu8]
+
+    assert HttpError.bad_request("oops").message() == "oops"
+    let r = Route.post("upload", "/upload")
+        .multipart_body(JsonSchema.object("Upload"), "Multipart upload")
+        .response_binary(200, "application/octet-stream", "Raw result")
+    assert r.spec.request_body.is_some()
+    let _ = CorsConfig.permissive()
+    let _ = RateLimitConfig.per_minute(120)
+    let _ = SecurityHeadersConfig.strict()
+    let _ = BearerAuthConfig.with_public(["/health"])
+}
+
+test "WsHandler.BearerAuth and ws_negotiate_protocol protect WebSocket upgrades" {
+    let bearer: Map<str, Principal> = Map.new()
+    bearer.insert("ws-secret", Principal { id: "alice", roles: ["chat"] })
+    let keys: Map<str, Principal> = Map.new()
+    let ws_auth = BearerAuthConfig { required_roles: ["chat"] }
+
+    let ws_req = TestClient.get("/ws")
+        .header("sec-websocket-protocol", "graphql-ws, plasma-v1")
+        .build()
+    assert ws_negotiate_protocol(ws_req, ["other", "plasma-v1"]) == .Some("plasma-v1")
+    assert ws_negotiate_protocol(ws_req, ["none"]).is_none()
+
+    provide { Auth.StaticTokens(bearer, keys), WsHandler.Echo, WsHandler.BearerAuth(ws_auth) } {
+        let denied = WsHandler.on_connect(TestClient.get("/ws").build())
+        assert denied is .Err(.Unauthorized { .. })
+
+        let allowed = WsHandler.on_connect(TestClient.get("/ws").bearer("ws-secret").build())
+        assert allowed is .Ok(_)
+    }
+}

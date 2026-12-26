@@ -98,14 +98,14 @@ provide { Greeter.Friendly, AppHandler } {
 | Area | What Plasma ships in v0.1 |
 | --- | --- |
 | Routing | `{param}`, `:param`, `{*wildcard}`, `static > param > wildcard` precedence, sub-routers (`include_router`), `route_group`, modular `match_request`, `HEAD` fallback, `405` with `Allow`, `Router.validate()` |
-| Extractors | `Path`, `Query` (plus infallible `Context.query`), `Header`, `Cookie`, `Json` (`extract`, `extract_validated`, `extract_schema`, `extract_strict`), `Form`, binary-safe `Multipart`, `RawBody` |
-| Binary & Extensions | Exact `Vec<u8>` bodies on `Request`, `Response`, and `MultipartPart`, plus middleware `extensions` (`Request.ext`/`with_ext` and `CurrentRequest.request_ext`) |
-| Validation | Recursive JSON Schema 2020-12 checks + custom `Validate` + `Validator` helpers, FastAPI-compatible 422 JSON (`loc`, `msg`, `type`) |
-| OpenAPI & Docs | Automatic OpenAPI `3.1.0` JSON (`nullable` as `["type","null"]`, `$ref`, `securitySchemes`, `HTTPValidationError`) + `/openapi.json` + `/docs` + `/redoc` |
-| DI & Context | Native `needs` / `provide`, `Clock`, `RequestIdGen`, `TraceSink`, `Auth`, `SessionStore`, `WsHandler`, `RequestScope` (`CurrentUser`, `CurrentSession`, `CurrentRequest`) |
-| Middleware | `ErrorHandler`, `Cors`, `RequestId`, `Tracing`, `BearerAuth`, `ApiKeyAuth`, `Session`, `SecurityHeaders`, `RateLimit`, `ETag` (`304`), `Compress` (`gzip`), `StaticFiles` |
-| Streaming & WS | Server-Sent Events (`SseEvent`, `SseStream`, `parse_sse_events`, `Last-Event-ID`), chunked / NDJSON (`ChunkStream`), and pure RFC 6455 WebSockets (`ws_handshake_response`, `ws_decode_frame`, `WsHandler`) |
-| Transports | In-memory `TestClient`, native async HTTP/1.1 + WS TCP server (`plasma.serve` with chunked requests, read timeouts, signal drain), Cloudflare Workers / Wasm `cdylib` (`plasma.workers` with binary envelopes, JSPI `HostKv`, and Hibernating WebSocket DO) |
+| Extractors | `Path` (incl. `f64`), `Query` (incl. infallible `Context.query` & `f64`), `Header` (incl. `accepts`), `Cookie`, `Json` (`extract`, `extract_optional`, `extract_validated`, `extract_schema`, `extract_strict`), `Form`, binary-safe `Multipart`, `RawBody` |
+| Binary & Extensions | Exact `Vec<u8>` bodies on `Request`, `Response`, `MultipartPart`, and `ChunkStream.write_bytes`, plus middleware `extensions` (`Request.ext`/`with_ext` and `CurrentRequest.request_ext`) |
+| Validation | Recursive JSON Schema 2020-12 checks (incl. `email`, `uuid`, `date`, `uri` formats) + custom `Validate` + `Validator` helpers, FastAPI-compatible 422 JSON (`loc`, `msg`, `type`) |
+| OpenAPI & Docs | Automatic OpenAPI `3.1.0` JSON (`nullable` as `["type","null"]`, `$ref`, `securitySchemes`, `HTTPValidationError`, `multipart_body`, `binary_body`) + `/openapi.json` + `/docs` + `/redoc` |
+| DI & Context | Native `needs` / `provide`, `Clock`, `RequestIdGen`, `TraceSink`, `Auth`, `SessionStore`, `WsHandler` (`BearerAuth`, `ApiKeyAuth`), `RequestScope` (`CurrentUser`, `CurrentSession`, `CurrentRequest`) |
+| Middleware | `ErrorHandler`, `Cors`, `RequestId`, `Tracing`, `BearerAuth`, `ApiKeyAuth`, `Session` (`Save`/`Rotate`/`Destroy`), `Csrf`, `HmacAuth` (constant-time SHA-256), `BodyLimit`, `TrustedProxy`, `SecurityHeaders`, `RateLimit`, `ETag` (`304`), `Compress` (`gzip`), `StaticFiles` |
+| Streaming & WS | Server-Sent Events (`SseEvent`, `SseStream`, `LiveSseWriter`, `parse_sse_events`, `Last-Event-ID`), chunked / binary / NDJSON (`ChunkStream`), and RFC 6455 WebSockets (`ws_handshake_response`, `ws_negotiate_protocol`, `ws_decode_frame`, `WsHandler`) |
+| Transports | In-memory `TestClient`, native async HTTP/1.1 + WS TCP server (`plasma.serve` with chunked requests, `Expect: 100-continue`, `listen_any`, read timeouts, signal drain), Cloudflare Workers / Wasm `cdylib` (`plasma.workers` with binary envelopes, JSPI `HostKv` get/put/delete, `HostFetch`, `scheduled` cron, and `PlasmaWebSocketDO`) |
 
 ## Workspace Packages
 

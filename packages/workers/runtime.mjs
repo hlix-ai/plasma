@@ -42,9 +42,11 @@ const HAS_JSPI =
  * Instantiates the compiled Plasma Wasm module with Cloudflare Workers host callbacks,
  * binary envelope support, and optional JSPI async KV bindings.
  */
-function instantiatePlasma(wasmModule, env, onResponse, onChunk) {
+function instantiatePlasma(wasmModule, env, onResponse, onChunk, options = {}) {
   let exportsRef;
   let lastKvValue = new Uint8Array();
+  let lastFetchValue = new Uint8Array();
+  const fetchFn = typeof options.fetchImpl === "function" ? options.fetchImpl : globalThis.fetch;
   const viewBytes = (ptr, len) => new Uint8Array(exportsRef.memory.buffer, ptr >>> 0, len >>> 0);
   const readUtf8 = (ptr, len) => dec.decode(viewBytes(ptr, len));
 
@@ -61,6 +63,44 @@ function instantiatePlasma(wasmModule, env, onResponse, onChunk) {
     }
     lastKvValue = enc.encode(String(val));
     return lastKvValue.length;
+  };
+
+  const kvPutImpl = async (kPtr, kLen, vPtr, vLen) => {
+    if (!env?.KV || typeof env.KV.put !== "function") return;
+    await env.KV.put(readUtf8(kPtr, kLen), readUtf8(vPtr, vLen));
+  };
+
+  const kvDeleteImpl = async (kPtr, kLen) => {
+    if (!env?.KV || typeof env.KV.delete !== "function") return;
+    await env.KV.delete(readUtf8(kPtr, kLen));
+  };
+
+  const fetchLenImpl = async (ptr, len) => {
+    if (typeof fetchFn !== "function") {
+      lastFetchValue = new Uint8Array();
+      return -1;
+    }
+    try {
+      const req = JSON.parse(readUtf8(ptr, len));
+      const headers = new Headers();
+      for (const h of req.headers ?? []) {
+        headers.append(h.name, h.value);
+      }
+      const method = (req.method ?? "GET").toUpperCase();
+      const res = await fetchFn(req.url, {
+        method,
+        headers,
+        body: method === "GET" || method === "HEAD" ? undefined : (req.body ?? ""),
+      });
+      const resHeaders = [];
+      res.headers.forEach((value, name) => resHeaders.push({ name, value }));
+      const body = await res.text();
+      lastFetchValue = enc.encode(JSON.stringify({ status: res.status, headers: resHeaders, body }));
+      return lastFetchValue.length;
+    } catch {
+      lastFetchValue = new Uint8Array();
+      return -1;
+    }
   };
 
   const syncKvGetLen = (ptr, len) => {
@@ -86,6 +126,12 @@ function instantiatePlasma(wasmModule, env, onResponse, onChunk) {
       plasma_kv_get_len: HAS_JSPI ? new WebAssembly.Suspending(kvGetLenImpl) : syncKvGetLen,
       plasma_kv_get_take: (ptr, len) => {
         viewBytes(ptr, len).set(lastKvValue.subarray(0, len >>> 0));
+      },
+      plasma_kv_put: HAS_JSPI ? new WebAssembly.Suspending(kvPutImpl) : () => {},
+      plasma_kv_delete: HAS_JSPI ? new WebAssembly.Suspending(kvDeleteImpl) : () => {},
+      plasma_fetch_len: HAS_JSPI ? new WebAssembly.Suspending(fetchLenImpl) : () => -1,
+      plasma_fetch_take: (ptr, len) => {
+        viewBytes(ptr, len).set(lastFetchValue.subarray(0, len >>> 0));
       },
     },
   };
@@ -206,37 +252,57 @@ function applyWsActions(ws, rawActionsEnvelope) {
 /**
  * Creates a Cloudflare Workers module handler (`{ fetch }`) backed by a compiled Plasma Wasm module.
  */
-export function createPlasmaWorker(wasmModule) {
-  return {
-    async fetch(req, env = {}) {
-      const url = new URL(req.url);
-      if (url.pathname === "/probe") {
-        const host = instantiatePlasma(wasmModule, env, () => {}, () => {});
-        const result = host.probe();
-        return Response.json(result, { status: result.length > 0 ? 200 : 500 });
-      }
+export function createPlasmaWorker(wasmModule, options = {}) {
+  async function fetch(req, env = {}) {
+    const url = new URL(req.url);
+    if (url.pathname === "/probe") {
+      const host = instantiatePlasma(wasmModule, env, () => {}, () => {}, options);
+      const result = host.probe();
+      return Response.json(result, { status: result.length > 0 ? 200 : 500 });
+    }
 
-      const envelope = await toRequestEnvelope(req);
-      let envelopeRaw = "";
-      const chunks = [];
-      const host = instantiatePlasma(
-        wasmModule,
-        env,
-        (payload) => {
-          envelopeRaw = payload;
-        },
-        (chunk) => {
-          chunks.push(chunk);
-        }
+    const envelope = await toRequestEnvelope(req);
+    let envelopeRaw = "";
+    const chunks = [];
+    const host = instantiatePlasma(
+      wasmModule,
+      env,
+      (payload) => {
+        envelopeRaw = payload;
+      },
+      (chunk) => {
+        chunks.push(chunk);
+      },
+      options
+    );
+
+    const status = await host.handle(JSON.stringify(envelope));
+    if (!envelopeRaw) {
+      return Response.json({ error: "empty wasm response" }, { status: status || 500 });
+    }
+    return buildResponseFromEnvelope(envelopeRaw, chunks);
+  }
+
+  async function scheduled(controller, env, ctx) {
+    const task = (async () => {
+      if (typeof options.onScheduled === "function") {
+        return options.onScheduled(controller, env, ctx);
+      }
+      const ts = controller?.scheduledTime ?? Date.now();
+      return fetch(
+        new Request(`https://scheduled.internal/cron?ts=${ts}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ scheduledTime: ts, cron: controller?.cron ?? "" }),
+        }),
+        env
       );
+    })();
+    ctx?.waitUntil?.(task);
+    return task;
+  }
 
-      const status = await host.handle(JSON.stringify(envelope));
-      if (!envelopeRaw) {
-        return Response.json({ error: "empty wasm response" }, { status: status || 500 });
-      }
-      return buildResponseFromEnvelope(envelopeRaw, chunks);
-    },
-  };
+  return { fetch, scheduled };
 }
 
 /**

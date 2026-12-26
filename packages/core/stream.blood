@@ -231,9 +231,10 @@ pub fn parse_sse_events(raw: str) -> Vec<SseEvent> {
     out
 }
 
-/// Builder for generic chunked streaming responses (plain text, NDJSON, etc.).
+/// Builder for generic chunked streaming responses (plain text, NDJSON, or raw binary chunks).
 pub struct ChunkStream {
     priv chunks: Vec<str>,
+    priv chunks_bytes: Vec<Vec<u8>>,
     priv status: u16,
     priv content_type: str,
     priv headers: Vec<Header>,
@@ -241,7 +242,7 @@ pub struct ChunkStream {
 
 /// Creates a chunked stream with `content_type`.
 pub fn ChunkStream.new(content_type: str) -> ChunkStream {
-    ChunkStream { chunks: [], status: 200, content_type: content_type.clone(), headers: [] }
+    ChunkStream { chunks: [], chunks_bytes: [], status: 200, content_type: content_type.clone(), headers: [] }
 }
 
 /// Creates an `application/x-ndjson` chunked stream.
@@ -266,6 +267,15 @@ pub fn ChunkStream.write(mut s: ChunkStream, chunk: str) {
     s.chunks.push(chunk.clone())
 }
 
+/// Appends a raw binary chunk (preserving non-UTF-8 bytes).
+pub fn ChunkStream.write_bytes(mut s: ChunkStream, data: [u8]) {
+    let copied: Vec<u8> = []
+    for b in data {
+        copied.push(b)
+    }
+    s.chunks_bytes.push(move copied)
+}
+
 /// Appends a line terminated by `\n`.
 pub fn ChunkStream.write_line(mut s: ChunkStream, line: str) {
     s.chunks.push("$line\n")
@@ -288,6 +298,7 @@ pub fn ChunkStream.finish(move s: ChunkStream) -> Response {
         headers: [Header { name: "content-type", value: s.content_type }],
         body,
         chunks: move s.chunks,
+        chunks_bytes: move s.chunks_bytes,
         is_stream: true,
     }
     for h in move s.headers {

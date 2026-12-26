@@ -113,7 +113,7 @@ describe("Plasma HTTP/1.1 real llhttp wire oracle", () => {
       return;
     }
 
-    const proc = spawn(bin, ["--serve-n", "10", "0"], {
+    const proc = spawn(bin, ["--serve-n", "12", "0"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const exited = new Promise((resolve) => proc.once("exit", resolve));
@@ -217,6 +217,36 @@ describe("Plasma HTTP/1.1 real llhttp wire oracle", () => {
       });
       assert.equal(notMod.status, 304);
       assert.equal(notMod.raw.length, 0);
+
+      // Incremental binary chunked response decoded by Node llhttp
+      const binStream = await requestHttp1(port, "GET", "/bin-stream");
+      assert.equal(binStream.status, 200);
+      assert.equal(binStream.headers["transfer-encoding"], "chunked");
+      assert.deepEqual(binStream.raw, Buffer.from([0x00, 0xff, 0xfe, 0x80, 0x42]));
+
+      // Real Expect: 100-continue upload over loopback TCP
+      const contRes = await new Promise((resolve, reject) => {
+        const socket = net.connect(port, "127.0.0.1");
+        let stage = 0;
+        let buf = "";
+        socket.on("connect", () => {
+          socket.write(
+            "POST /echo-bytes HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+          );
+        });
+        socket.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          if (stage === 0 && buf.includes("HTTP/1.1 100 Continue\r\n\r\n")) {
+            stage = 1;
+            socket.write("hello");
+          }
+        });
+        socket.on("end", () => resolve(buf));
+        socket.on("error", reject);
+      });
+      assert.ok(contRes.startsWith("HTTP/1.1 100 Continue\r\n\r\n"));
+      assert.ok(contRes.includes("HTTP/1.1 200 OK\r\n"));
+      assert.ok(contRes.endsWith("hello"));
 
       const code = await exited;
       assert.equal(code, 0, `expected clean exit 0, got ${code}`);

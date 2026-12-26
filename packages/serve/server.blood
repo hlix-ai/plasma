@@ -27,6 +27,138 @@ pub fn listen_localhost(port: u16) -> std.os.Fd needs { std.sys.Net } fails { st
     std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
 }
 
+/// Binds an IPv4 wildcard (`0.0.0.0:<port>`) TCP listener for container/production deployments.
+pub fn listen_any(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.unspecified(port), std.sys.ListenOptions {})?
+}
+
+/// Binds an IPv6 wildcard (`[::]:<port>`) TCP listener.
+pub fn listen_any_v6(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(port), std.sys.ListenOptions {})?
+}
+
+/// Binds a TCP listener on an explicit socket address and options.
+pub fn listen_addr(addr: std.sys.SocketAddr, opts: std.sys.ListenOptions) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(addr, opts)?
+}
+
+/// Writes `resp` over `conn`. For streaming responses (`is_stream`), flushes headers first,
+/// then sends each text or binary chunk frame incrementally, then writes the terminating `0\r\n\r\n`.
+pub fn send_response_streaming(conn: std.os.Fd, resp: plasma.Response, keep_alive: bool)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if !resp.is_stream || resp.status == 101u16 || resp.status == 204u16 || resp.status == 304u16 {
+        let wire = encode_response_with_keep_alive(resp, keep_alive)
+        std.sys.Net.send(conn, wire.view_of())?
+        return
+    }
+    let head = encode_response_head(resp, keep_alive)
+    std.sys.Net.send(conn, head.view_of())?
+    if !resp.chunks_bytes.is_empty() {
+        for bchunk in resp.chunks_bytes {
+            if bchunk.is_empty() { continue }
+            let frame = encode_chunk_frame(bchunk)
+            std.sys.Net.send(conn, frame.view_of())?
+        }
+    } else if !resp.chunks.is_empty() {
+        for chunk in resp.chunks {
+            if chunk.is_empty() { continue }
+            let frame = encode_chunk_frame(std.bytes.of_str(chunk))
+            std.sys.Net.send(conn, frame.view_of())?
+        }
+    } else if !resp.body.is_empty() {
+        let frame = encode_chunk_frame(std.bytes.of_str(resp.body))
+        std.sys.Net.send(conn, frame.view_of())?
+    }
+    std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
+}
+
+/// Incremental server-push SSE writer streaming live events directly over an open TCP socket.
+/// Linear so the underlying `std.os.Fd` is always closed cleanly via `finish` or `close`.
+pub linear struct LiveSseWriter {
+    priv conn: std.os.Fd,
+    priv finished: bool,
+}
+
+/// Begins a live chunked `text/event-stream` response on `conn`.
+pub fn LiveSseWriter.begin(move conn: std.os.Fd, status: u16, extra_headers: [plasma.Header]) -> LiveSseWriter
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let headers: Vec<plasma.Header> = [
+        plasma.Header { name: "content-type", value: "text/event-stream; charset=utf-8" },
+        plasma.Header { name: "cache-control", value: "no-cache" },
+        plasma.Header { name: "x-accel-buffering", value: "no" },
+    ]
+    for h in extra_headers {
+        headers.push(h.clone())
+    }
+    let resp = plasma.Response { status, headers: move headers, is_stream: true }
+    let head = encode_response_head(resp, false)
+    let send_err: Option<std.sys.IoError> = try {
+        std.sys.Net.send(conn, head.view_of())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if send_err is .Some(err) {
+        std.sys.Net.close_quiet(move conn)
+        fail err
+    }
+    LiveSseWriter { conn: move conn, finished: false }
+}
+
+/// Writes an encoded `SseEvent` frame immediately over `w`.
+pub fn LiveSseWriter.send_event(w: LiveSseWriter, ev: plasma.SseEvent)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    w.send_chunk(std.bytes.of_str(ev.encode()))?
+}
+
+/// Writes an SSE keep-alive comment line immediately over `w`.
+pub fn LiveSseWriter.send_comment(w: LiveSseWriter, text: str)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    w.send_event(plasma.sse_comment(text))?
+}
+
+/// Writes raw bytes as a single HTTP/1.1 chunked frame over `w`.
+pub fn LiveSseWriter.send_chunk(w: LiveSseWriter, data: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if w.finished || data.is_empty() { return }
+    let frame = encode_chunk_frame(data)
+    std.sys.Net.send(w.conn, frame.view_of())?
+}
+
+/// Sends the terminating zero-length chunk and returns the underlying socket.
+pub fn LiveSseWriter.finish(move w: LiveSseWriter) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let LiveSseWriter { conn, finished } = move w
+    if !finished {
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if send_err is .Some(err) {
+            std.sys.Net.close_quiet(move conn)
+            fail err
+        }
+    }
+    conn
+}
+
+/// Sends the terminating chunk (best-effort) and closes the underlying socket.
+pub fn LiveSseWriter.close(move w: LiveSseWriter) needs { std.sys.Net } {
+    let LiveSseWriter { conn, finished } = move w
+    defer std.sys.Net.close_quiet(move conn)
+    if !finished {
+        let _ok = try {
+            std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
 /// Advances the read cursor `head` by `consumed`, clearing or amortizing compaction of `buf`.
 priv fn advance_buffer(mut buf: std.bytes.Bytes, head: u64, consumed: u64) -> u64 {
     let next_head = head + consumed
@@ -63,6 +195,7 @@ pub fn handle_connection_with_config(move conn: std.os.Fd, config: ServerConfig)
     let served: u64 = 0
     while true {
         let close_after = false
+        let sent_continue = false
         let resp_opt: Option<plasma.Response> = loop () {
             let unread = buf.len() - head
             let view = buf.view_range(head, buf.len())
@@ -87,6 +220,16 @@ pub fn handle_connection_with_config(move conn: std.os.Fd, config: ServerConfig)
                     if unread > config.max_request_bytes + 65_536u64 {
                         close_after = true
                         break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
+                    }
+                    if !sent_continue {
+                        if request_expects_continue(view) is .Some(decl_len) {
+                            if decl_len > config.max_request_bytes {
+                                close_after = true
+                                break .Some(plasma.HttpError.payload_too_large("request body exceeds max_request_bytes").to_response())
+                            }
+                            std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
+                            sent_continue = true
+                        }
                     }
                     let got = std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
                     if got == 0u64 {
@@ -101,8 +244,7 @@ pub fn handle_connection_with_config(move conn: std.os.Fd, config: ServerConfig)
             }
         }
         let .Some(resp) = resp_opt else { break }
-        let wire = encode_response_with_keep_alive(resp, !close_after)
-        std.sys.Net.send(conn, wire.view_of())?
+        send_response_streaming(conn, resp, !close_after)?
         if close_after { break }
     }
 }
@@ -117,6 +259,7 @@ pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
     let served: u64 = 0
     while true {
         let close_after = false
+        let sent_continue = false
         let resp_opt: Option<plasma.Response> = loop () {
             let unread = buf.len() - head
             let view = buf.view_range(head, buf.len())
@@ -141,6 +284,16 @@ pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
                     if unread > config.max_request_bytes + 65_536u64 {
                         close_after = true
                         break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
+                    }
+                    if !sent_continue {
+                        if request_expects_continue(view) is .Some(decl_len) {
+                            if decl_len > config.max_request_bytes {
+                                close_after = true
+                                break .Some(plasma.HttpError.payload_too_large("request body exceeds max_request_bytes").to_response())
+                            }
+                            std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
+                            sent_continue = true
+                        }
                     }
                     let timed_out = false
                     let got = if served > 0 && unread == 0 && config.keep_alive_idle_ms > 0 {
@@ -197,8 +350,7 @@ pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
             }
         }
         let .Some(resp) = resp_opt else { break }
-        let wire = encode_response_with_keep_alive(resp, !close_after)
-        std.sys.Net.send(conn, wire.view_of())?
+        send_response_streaming(conn, resp, !close_after)?
         if close_after { break }
     }
 }

@@ -385,6 +385,11 @@ pub fn validate_json_schema(val: std.json.Value, schema: JsonSchema, loc: Vec<st
                     issues.push(ValidationIssue { loc: loc.clone(), msg: "Input should be one of the allowed enum values", kind: "enum" })
                 }
             }
+            if !schema.format.is_empty() {
+                if validate_string_format(schema.format, s) is .Some(msg) {
+                    issues.push(ValidationIssue { loc: loc.clone(), msg, kind: "value_error.format" })
+                }
+            }
         },
         "integer" => {
             if !val.is_number() {
@@ -913,4 +918,81 @@ pub fn render_redoc_html(title: str, openapi_url: str) -> str {
     </body>
     </html>
     """
+}
+
+priv fn is_ascii_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn validate_string_format(format: str, s: str) -> Option<str> {
+    match ascii_lower(format) {
+        "email" => {
+            for i in 0..s.len() {
+                let b = s.byte(i)
+                if b <= 32u8 || b >= 127u8 {
+                    return .Some("Input should be a valid email address")
+                }
+            }
+            let at_pos = try { s.find("@")? } catch { NotFound => return .Some("Input should be a valid email address") }
+            if at_pos == 0 || at_pos + 1 >= s.len() {
+                return .Some("Input should be a valid email address")
+            }
+            let domain = slice_from(s, at_pos + 1)
+            if domain.contains("@") || !domain.contains(".") || domain.starts_with(".") || domain.ends_with(".") || domain.contains("..") {
+                return .Some("Input should be a valid email address")
+            }
+            .None
+        },
+        "uuid" => {
+            if s.len() != 36u64 {
+                return .Some("Input should be a valid UUID")
+            }
+            for i in 0..36u64 {
+                let b = s.byte(i)
+                if i == 8 || i == 13 || i == 18 || i == 23 {
+                    if b != '-' { return .Some("Input should be a valid UUID") }
+                } else if !is_ascii_hex_byte(b) {
+                    return .Some("Input should be a valid UUID")
+                }
+            }
+            .None
+        },
+        "date" => {
+            if s.len() != 10u64 || s.byte(4) != '-' || s.byte(7) != '-' {
+                return .Some("Input should be a valid ISO date (YYYY-MM-DD)")
+            }
+            let idx = 0u64
+            while idx < 10u64 {
+                if idx != 4 && idx != 7 && !is_ascii_digit_byte(s.byte(idx)) {
+                    return .Some("Input should be a valid ISO date (YYYY-MM-DD)")
+                }
+                idx += 1
+            }
+            let month = (s.byte(5) - '0').to_u64() * 10u64 + (s.byte(6) - '0').to_u64()
+            let day = (s.byte(8) - '0').to_u64() * 10u64 + (s.byte(9) - '0').to_u64()
+            if month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 {
+                return .Some("Input should be a valid ISO date (YYYY-MM-DD)")
+            }
+            .None
+        },
+        "uri" | "url" => {
+            let low = ascii_lower(s)
+            let rest = if low.starts_with("https://") {
+                slice_from(s, 8)
+            } else if low.starts_with("http://") {
+                slice_from(s, 7)
+            } else {
+                return .Some("Input should be a valid HTTP/HTTPS URL")
+            }
+            if rest.is_empty() || rest.starts_with("/") || rest.contains(" ") || rest.contains("\r") || rest.contains("\n") {
+                return .Some("Input should be a valid HTTP/HTTPS URL")
+            }
+            .None
+        },
+        _ => .None,
+    }
 }

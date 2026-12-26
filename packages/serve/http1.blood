@@ -343,7 +343,15 @@ pub fn encode_response_with_keep_alive(resp: plasma.Response, keep_alive: bool) 
             out.push_str(conn_hdr)
         }
         out.push_str("\r\n")
-        if !resp.chunks.is_empty() {
+        if !resp.chunks_bytes.is_empty() {
+            for bchunk in resp.chunks_bytes {
+                if bchunk.is_empty() { continue }
+                push_hex_minimal(mut out, bchunk.len())
+                out.push_str("\r\n")
+                out.push_bytes(bchunk)
+                out.push_str("\r\n")
+            }
+        } else if !resp.chunks.is_empty() {
             for chunk in resp.chunks {
                 if chunk.is_empty() { continue }
                 push_hex_minimal(mut out, chunk.len())
@@ -372,6 +380,79 @@ pub fn encode_response_with_keep_alive(resp: plasma.Response, keep_alive: bool) 
         out.push_bytes(body_bytes)
     }
     out
+}
+
+/// Encodes only the HTTP/1.1 status line and headers (for incremental chunked/SSE streaming).
+pub fn encode_response_head(resp: plasma.Response, keep_alive: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(sanitize_header(plasma.status_reason(resp.status)))
+    out.push_str("\r\n")
+
+    let has_transfer_encoding = false
+    let has_connection = false
+    for h in resp.headers {
+        let safe_name = sanitize_header(h.name)
+        let safe_val = sanitize_header(h.value)
+        if safe_name.is_empty() { continue }
+        let low = ascii_lower(safe_name)
+        if low == "content-length" { continue }
+        if low == "transfer-encoding" { has_transfer_encoding = true }
+        if low == "connection" { has_connection = true }
+        out.push_str(safe_name)
+        out.push_str(": ")
+        out.push_str(safe_val)
+        out.push_str("\r\n")
+    }
+    if !has_transfer_encoding {
+        out.push_str("transfer-encoding: chunked\r\n")
+    }
+    if !has_connection {
+        if keep_alive {
+            out.push_str("connection: keep-alive\r\n")
+        } else {
+            out.push_str("connection: close\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    out
+}
+
+/// Encodes a single HTTP/1.1 chunked-transfer frame (`<hex>\r\n<data>\r\n`).
+pub fn encode_chunk_frame(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 16)
+    push_hex_minimal(mut out, data.len())
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+    out
+}
+
+/// Returns `Some(declared_content_length)` when `raw` contains complete HTTP/1.1 headers
+/// with `Expect: 100-continue` so the server can send `100 Continue` (or reject `413`) early.
+pub fn request_expects_continue(raw: [u8]) -> Option<u64> {
+    let .Some(sep_pos) = find_header_end(raw) else { return .None }
+    let head = (try std.text.from_utf8_slice(raw[0..sep_pos])).ok()?
+    let lines = head.split("\r\n")
+    let expects = false
+    let content_length: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        let colon = try { line.find(":")? } catch { NotFound => continue }
+        let name = ascii_lower(slice_range(line, 0, colon).trim())
+        let val = ascii_lower(slice_from(line, colon + 1).trim())
+        if name == "expect" && val == "100-continue" {
+            expects = true
+        } else if name == "content-length" {
+            if (try std.num.parse_u64(val)).ok() is .Some(n) {
+                content_length = n
+            }
+        }
+    }
+    if expects { .Some(content_length) } else { .None }
 }
 
 priv fn is_http_1_0_request_line(raw: [u8]) -> bool {

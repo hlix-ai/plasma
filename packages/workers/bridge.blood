@@ -61,12 +61,61 @@ pub layer EdgeSink.Memory: EdgeSink, EdgeSink.Read {
 /// Optional async host KV service (implemented via JSPI in Workers or `HostKv.Memory` in tests).
 pub shareable service HostKv {
     fn get(key: str) -> Option<str>
+    fn put(key: str, value: str)
+    fn delete(key: str)
 }
 
-/// In-memory `HostKv` layer for offline tests.
+priv fn new_kv_mutex(entries: Map<str, str>) -> std.sync.Mutex<Map<str, str>> {
+    std.sync.Mutex.new(entries.clone())
+}
+
+/// In-memory `HostKv` layer supporting `get`, `put`, and `delete` for offline tests.
 pub layer HostKv.Memory(entries: Map<str, str>): HostKv {
+    let store: std.sync.Mutex<Map<str, str>> = new_kv_mutex(entries)
     fn get(key: str) -> Option<str> {
-        entries.get_cloned(key)
+        store.with { m => m.get_cloned(key) }
+    }
+    fn put(key: str, value: str) {
+        let k = key.clone()
+        let v = value.clone()
+        store.with { mut m => m.insert(k, v) }
+    }
+    fn delete(key: str) {
+        store.with { mut m =>
+            let _ = m.remove(key)
+        }
+    }
+}
+
+/// Outbound HTTP request passed to the edge `HostFetch` service.
+@derive(Eq, Show, std.Json)
+pub struct HostHttpRequest {
+    pub method: plasma.Method = .GET,
+    pub url: str,
+    pub headers: Vec<plasma.Header> = [],
+    pub body: str = "",
+}
+
+/// Outbound HTTP response returned by the edge `HostFetch` service.
+@derive(Eq, Show, std.Json)
+pub struct HostHttpResponse {
+    pub status: u16,
+    pub headers: Vec<plasma.Header> = [],
+    pub body: str = "",
+}
+
+/// Optional async outbound HTTP `fetch` service (JSPI in Workers, `HostFetch.Memory` in tests).
+pub shareable service HostFetch {
+    fn fetch(req: HostHttpRequest) -> Result<HostHttpResponse, str>
+}
+
+/// In-memory `HostFetch` layer matching requests by exact URL for offline tests.
+pub layer HostFetch.Memory(routes: Map<str, HostHttpResponse>): HostFetch {
+    fn fetch(req: HostHttpRequest) -> Result<HostHttpResponse, str> {
+        match routes.get_cloned(req.url) {
+            .Some(resp) => .Ok(resp),
+            .None => .Err("no mock response for url: ${req.url}"),
+        }
     }
 }
 
@@ -129,7 +178,11 @@ pub fn handle_json_request(req_json: str) -> u16 needs { plasma.Handler, EdgeSin
     }
     EdgeSink.emit_response(std.json.encode(env))
     if resp.is_stream {
-        if !resp.chunks.is_empty() {
+        if !resp.chunks_bytes.is_empty() {
+            for bchunk in resp.chunks_bytes {
+                EdgeSink.emit_chunk(std.enc.base64_str(bchunk, .Standard))
+            }
+        } else if !resp.chunks.is_empty() {
             for chunk in resp.chunks {
                 EdgeSink.emit_chunk(chunk)
             }

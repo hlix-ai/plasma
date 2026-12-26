@@ -126,6 +126,23 @@ pub fn HttpError.code(err: HttpError) -> str {
     }
 }
 
+/// Returns the human-readable message associated with `err`.
+pub fn HttpError.message(err: HttpError) -> str {
+    match err {
+        .BadRequest { message } => message.clone(),
+        .Unauthorized { message } => message.clone(),
+        .Forbidden { message } => message.clone(),
+        .NotFound { message } => message.clone(),
+        .MethodNotAllowed { allow } => "method not allowed (allow: $allow)",
+        .Conflict { message } => message.clone(),
+        .PayloadTooLarge { message } => message.clone(),
+        .Validation { issues } => "validation failed (${issues.len()} issue(s))",
+        .TooManyRequests { message, .. } => message.clone(),
+        .Internal { message } => message.clone(),
+        .Custom { message, .. } => message.clone(),
+    }
+}
+
 /// Encodes `issues` into FastAPI-compatible JSON: `{"detail":[{"loc":[...],"msg":"...","type":"..."}]}`.
 pub fn encode_validation_body(issues: [ValidationIssue]) -> str {
     let out = std.bytes.Bytes.with_capacity(64)

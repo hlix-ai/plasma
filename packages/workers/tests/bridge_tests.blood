@@ -83,12 +83,27 @@ test "edge bridge round-trips non-UTF-8 binary bodies via base64" {
     }
 }
 
-test "edge bridge HostKv.Memory resolves keys offline" {
+test "edge bridge HostKv.Memory supports get, put, and delete offline" {
     let entries: Map<str, str> = Map.new()
     entries.insert("greeting", "hello-edge")
     provide { HostKv.Memory(entries) } {
         assert HostKv.get("greeting") == .Some("hello-edge")
         assert HostKv.get("missing").is_none()
+        HostKv.put("new", "val")
+        assert HostKv.get("new") == .Some("val")
+        HostKv.delete("greeting")
+        assert HostKv.get("greeting").is_none()
+    }
+}
+
+test "edge bridge HostFetch.Memory resolves mocked outbound HTTP calls offline" {
+    let routes: Map<str, HostHttpResponse> = Map.new()
+    routes.insert("https://api.example/ping", HostHttpResponse { status: 200u16, body: "pong" })
+    provide { HostFetch.Memory(routes) } {
+        let ok = HostFetch.fetch(HostHttpRequest { url: "https://api.example/ping" })
+        assert ok == .Ok(HostHttpResponse { status: 200u16, body: "pong" })
+        let miss = HostFetch.fetch(HostHttpRequest { url: "https://api.example/nope" })
+        assert miss is .Err(_)
     }
 }
 

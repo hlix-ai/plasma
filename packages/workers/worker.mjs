@@ -1,4 +1,5 @@
 import mod from "./plasma.wasm";
-import { createPlasmaWorker } from "./runtime.mjs";
+import { createPlasmaHibernatingDO, createPlasmaWorker } from "./runtime.mjs";
 
+export const PlasmaWebSocketDO = createPlasmaHibernatingDO(mod);
 export default createPlasmaWorker(mod);

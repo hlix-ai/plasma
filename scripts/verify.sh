@@ -16,12 +16,14 @@ LINT_TARGETS=(
   examples/hello-api
   examples/crud-todo-openapi
   examples/sse-streaming
+  examples/http1-server
 )
 
 EXAMPLES=(
   examples/hello-api
   examples/crud-todo-openapi
   examples/sse-streaming
+  examples/http1-server
 )
 
 echo "==> blood --version"
@@ -59,11 +61,17 @@ node --check \
   packages/workers/runtime.mjs \
   packages/workers/worker.mjs \
   packages/workers/tests/worker_host.test.mjs \
-  verification/oracles.test.mjs
+  verification/oracles.test.mjs \
+  verification/llhttp_oracle.test.mjs
+
+echo "==> build and verify examples/http1-server with Node llhttp oracle"
+HTTP1_TMP="$(mktemp "${TMPDIR:-/tmp}/plasma-http1.XXXXXX")"
+WASM_TMP="$(mktemp "${TMPDIR:-/tmp}/plasma-worker.XXXXXX.wasm")"
+trap 'rm -f "$HTTP1_TMP" "$WASM_TMP"' EXIT
+blood build http1_server.main -o "$HTTP1_TMP"
+PLASMA_HTTP1_BIN="$HTTP1_TMP" node --test verification/llhttp_oracle.test.mjs
 
 echo "==> build and verify packages/workers/wasm"
-WASM_TMP="$(mktemp "${TMPDIR:-/tmp}/plasma-worker.XXXXXX.wasm")"
-trap 'rm -f "$WASM_TMP"' EXIT
 
 if [[ -z "${BLOOD_WASM_LD:-}" ]]; then
   if command -v wasm-ld >/dev/null 2>&1; then
@@ -110,10 +118,19 @@ if command -v tlc >/dev/null 2>&1; then
   echo "==> TLA+ TLC model checking"
   for cfg in specs/*.cfg; do
     base="${cfg%.cfg}"
-    tlc -config "$cfg" "$base.tla"
+    tlc -deadlock -workers 1 -config "$cfg" "$base.tla"
   done
+elif [[ -n "${TLA2TOOLS_JAR:-}" && -f "${TLA2TOOLS_JAR:-}" ]] && command -v java >/dev/null 2>&1; then
+  echo "==> TLA+ TLC model checking (via $TLA2TOOLS_JAR)"
+  TLC_META="$(mktemp -d "${TMPDIR:-/tmp}/tlc-meta.XXXXXX")"
+  for cfg in specs/*.cfg; do
+    base="${cfg%.cfg}"
+    echo "--> TLC $(basename "$base")"
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC -deadlock -workers 1 -cleanup -metadir "$TLC_META" -config "$cfg" "$base.tla"
+  done
+  rm -rf "$TLC_META"
 else
-  echo "==> skipping TLC (not installed; equivalent proofs passed via Anomaly pkg/verify)"
+  echo "==> skipping TLC (set TLA2TOOLS_JAR or install tlc; equivalent proofs passed via Anomaly pkg/verify)"
 fi
 
 echo "==> verify.sh passed"

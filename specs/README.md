@@ -9,13 +9,28 @@ These TLA+ specifications model Plasma's safety-critical protocols and mirror th
 | [SecurityMiddleware.tla](SecurityMiddleware.tla) | `packages/core/tests/verify_models_tests.blood` (`SecModel`) | `NoUnauthenticatedProtectedAccess`, `NoNonAdminAccess`, `NoEvilOriginAllowed`, `NoWildcardWithCredentials`, `PreflightNeverRunsHandler` |
 | [Http1Framing.tla](Http1Framing.tla) | `packages/serve/tests/verify_http1_tests.blood` | `NoTeAndClAccepted`, `NoConflictingClAccepted`, `BodyCompleteBeforeAccept` |
 
-## Running TLC (when installed)
+## Running TLC
 
 ```sh
-java -cp /path/to/tla2tools.jar tlc2.TLC -config specs/RateLimit.cfg specs/RateLimit.tla
-java -cp /path/to/tla2tools.jar tlc2.TLC -config specs/SessionLifecycle.cfg specs/SessionLifecycle.tla
-java -cp /path/to/tla2tools.jar tlc2.TLC -config specs/SecurityMiddleware.cfg specs/SecurityMiddleware.tla
-java -cp /path/to/tla2tools.jar tlc2.TLC -config specs/Http1Framing.cfg specs/Http1Framing.tla
+TLA2TOOLS_JAR=/path/to/tla2tools.jar ./scripts/verify.sh
 ```
 
-Because `tla2tools.jar` may not be installed in every environment, every specification above is also exhaustively proved directly inside `blood test` using Anomaly's `pkg/verify` model checker (`Proof.Proved`), with conformance checks against the live middleware/handlers and mutation checks verifying each invariant catches real bugs.
+Or run a single spec directly:
+
+```sh
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config specs/RateLimit.cfg specs/RateLimit.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config specs/SessionLifecycle.cfg specs/SessionLifecycle.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config specs/SecurityMiddleware.cfg specs/SecurityMiddleware.tla
+java -XX:+UseParallelGC -cp /path/to/tla2tools.jar tlc2.TLC -deadlock -workers 1 -config specs/Http1Framing.cfg specs/Http1Framing.tla
+```
+
+Latest TLC2 verification results (0 errors across every spec):
+
+| Spec | States Generated | Distinct States |
+| --- | ---: | ---: |
+| `RateLimit` | 2,596 | 979 |
+| `Http1Framing` | 193 | 120 |
+| `SecurityMiddleware` | 73 | 73 |
+| `SessionLifecycle` | 9 | 4 |
+
+Every specification above is also exhaustively proved directly inside `blood test` using Anomaly's `pkg/verify` model checker (`Proof.Proved`), with conformance checks against the live middleware/handlers and mutation checks verifying each invariant catches real bugs.

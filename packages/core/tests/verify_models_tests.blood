@@ -218,48 +218,27 @@ priv layer OkRateTarget: Handler {
     fn handle(_req: Request) -> Response { Response.ok("ok") }
 }
 
-@derive(Copy)
 priv struct RlSut {
+    limiter: RateLimiter,
     t: u8,
-    c0_start: u8,
-    c0_cnt: u8,
-    c1_start: u8,
-    c1_cnt: u8,
     last_allowed: bool,
     last_rem: u8,
     last_client: u8,
 }
 
 priv fn rl_sut_observe_req(mut sut: RlSut, client: u8) {
-    let ip = if client == 0u8 { "10.0.0.1" } else { "10.0.0.2" }
+    let key = if client == 0u8 { "ip:10.0.0.1" } else { "ip:10.0.0.2" }
     let now_ms = sut.t.to_u64() * 1000u64
-    let cfg = RateLimitConfig { max_requests: 2u64, window_ms: 2000u64 }
-    let res = provide { Clock.Fixed(now_ms), OkRateTarget, Handler.RateLimit(cfg) } {
-        TestClient.get("/ping").client_ip(ip).send()
-    }
-    // Note: each fresh provide creates a fresh Mutex bucket; verify single-instance state via helper below.
-    let _ = res
-    let next = rl_apply_req(RlModel { bug: .None }, RlState {
-        t: sut.t, c0_start: sut.c0_start, c0_cnt: sut.c0_cnt,
-        c1_start: sut.c1_start, c1_cnt: sut.c1_cnt,
-        last_allowed: sut.last_allowed, last_rem: sut.last_rem, last_client: sut.last_client,
-    }, client)
-    sut.c0_start = next.c0_start
-    sut.c0_cnt = next.c0_cnt
-    sut.c1_start = next.c1_start
-    sut.c1_cnt = next.c1_cnt
-    sut.last_allowed = next.last_allowed
-    sut.last_rem = next.last_rem
-    sut.last_client = next.last_client
+    let decision = sut.limiter.check(key, now_ms)
+    sut.last_client = client
+    sut.last_allowed = decision.allowed
+    sut.last_rem = decision.remaining.to_u8()
 }
 
 impl verify.Sut<RlState, RlAct> for RlSut {
     fn reset(mut sut: Self) {
+        sut.limiter = RateLimiter.new(RateLimitConfig { max_requests: 2u64, window_ms: 2000u64 })
         sut.t = 0u8
-        sut.c0_start = 0u8
-        sut.c0_cnt = 0u8
-        sut.c1_start = 0u8
-        sut.c1_cnt = 0u8
         sut.last_allowed = true
         sut.last_rem = RL_MAX_REQ
         sut.last_client = 2u8
@@ -276,17 +255,35 @@ impl verify.Sut<RlState, RlAct> for RlSut {
         }
     }
     fn observe(sut: Self) -> RlState {
+        let (c0_start, c0_cnt) = match sut.limiter.bucket_info("ip:10.0.0.1") {
+            .Some(pair) => ((pair.0 / 1000u64).to_u8(), pair.1.to_u8()),
+            .None => (0u8, 0u8),
+        }
+        let (c1_start, c1_cnt) = match sut.limiter.bucket_info("ip:10.0.0.2") {
+            .Some(pair) => ((pair.0 / 1000u64).to_u8(), pair.1.to_u8()),
+            .None => (0u8, 0u8),
+        }
         RlState {
             t: sut.t,
-            c0_start: sut.c0_start,
-            c0_cnt: sut.c0_cnt,
-            c1_start: sut.c1_start,
-            c1_cnt: sut.c1_cnt,
+            c0_start,
+            c0_cnt,
+            c1_start,
+            c1_cnt,
             last_allowed: sut.last_allowed,
             last_rem: sut.last_rem,
             last_client: sut.last_client,
         }
     }
+}
+
+priv shareable service ManualClockCtrl {
+    fn set_ms(ms: u64)
+}
+
+priv layer ManualClockStore: Clock, ManualClockCtrl {
+    let now: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn now_ms() -> u64 { now.with { cur => cur } }
+    fn set_ms(ms: u64) { now.with { mut cur => cur = ms } }
 }
 
 priv fn rl_explore(bug: RlBug) -> verify.Proof<RlAct> {
@@ -542,21 +539,46 @@ test "formal proof: rate limit liveness proves blocked client is eventually admi
     sp.liveness(g, .{ name: "rl_live_eventually_admitted" })
 }
 
-test "formal conformance: real rate limit middleware matches verified model" {
+test "formal conformance: real persistent RateLimiter matches verified model" {
     let cfg = RateLimitConfig { max_requests: 2u64, window_ms: 2000u64 }
-    let r1 = provide { Clock.Fixed(0u64), OkRateTarget, Handler.RateLimit(cfg) } {
-        TestClient.get("/ping").client_ip("10.0.0.1").send()
-    }
-    assert r1.status() == 200
-    assert r1.header("x-ratelimit-remaining") == .Some("1")
-
     let sp = verify.spec<RlModel, RlState, RlAct>(RlModel { bug: .None })
     let g = sp.explore(.{ name: "rl_conform", max_states: .Some(10_000) })
     let sut = RlSut {
-        t: 0u8, c0_start: 0u8, c0_cnt: 0u8, c1_start: 0u8, c1_cnt: 0u8,
-        last_allowed: true, last_rem: RL_MAX_REQ, last_client: 2u8,
+        limiter: RateLimiter.new(cfg),
+        t: 0u8,
+        last_allowed: true,
+        last_rem: RL_MAX_REQ,
+        last_client: 2u8,
     }
     sp.conform(g, mut sut, .{ name: "rl_sut" })
+}
+
+test "formal conformance: persistent Handler.RateLimit middleware matches model across clock ticks and clients" {
+    let cfg = RateLimitConfig { max_requests: 2u64, window_ms: 2000u64 }
+    provide { ManualClockStore, OkRateTarget, Handler.RateLimit(cfg) } {
+        // t=0ms: client 0 allowed (rem 1), client 0 allowed (rem 0), client 0 blocked (429).
+        ManualClockCtrl.set_ms(0u64)
+        let a1 = TestClient.get("/ping").client_ip("10.0.0.1").send()
+        assert a1.status() == 200 && a1.header("x-ratelimit-remaining") == .Some("1")
+        let a2 = TestClient.get("/ping").client_ip("10.0.0.1").send()
+        assert a2.status() == 200 && a2.header("x-ratelimit-remaining") == .Some("0")
+        let a3 = TestClient.get("/ping").client_ip("10.0.0.1").send()
+        assert a3.status() == 429 && a3.header("x-ratelimit-remaining") == .Some("0") && a3.header("retry-after") == .Some("2")
+
+        // t=0ms: client 1 is completely isolated from client 0.
+        let b1 = TestClient.get("/ping").client_ip("10.0.0.2").send()
+        assert b1.status() == 200 && b1.header("x-ratelimit-remaining") == .Some("1")
+
+        // t=1999ms: client 0 still inside [0, 2000) window -> blocked with retry-after: 1.
+        ManualClockCtrl.set_ms(1999u64)
+        let a4 = TestClient.get("/ping").client_ip("10.0.0.1").send()
+        assert a4.status() == 429 && a4.header("retry-after") == .Some("1")
+
+        // t=2000ms: window expires -> client 0 admitted again (rem 1).
+        ManualClockCtrl.set_ms(2000u64)
+        let a5 = TestClient.get("/ping").client_ip("10.0.0.1").send()
+        assert a5.status() == 200 && a5.header("x-ratelimit-remaining") == .Some("1")
+    }
 }
 
 test "formal proof: session lifecycle safety invariants and mutation checks" {

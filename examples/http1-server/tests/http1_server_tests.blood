@@ -1,0 +1,33 @@
+/// Offline tests for `http1_server` routes, security headers, 204, 422, and chunked wire output.
+namespace http1_server
+
+test "http1 server routes return security headers, 204, 422, and chunked sse wire" {
+    provide {
+        plasma.RequestIdGen.Counter("t"),
+        ServerAppHandler,
+        plasma.Handler.RequestId(plasma.RequestIdConfig {}),
+        plasma.Handler.Cors(plasma.CorsConfig {}),
+        plasma.Handler.SecurityHeaders(plasma.SecurityHeadersConfig {}),
+        plasma.Handler.ErrorHandler(plasma.ErrorConfig {}),
+    } {
+        let health = plasma.TestClient.get("/health").send()
+        assert health.status() == 200
+        assert health.header("x-content-type-options") == .Some("nosniff")
+        assert health.header("x-frame-options") == .Some("DENY")
+        assert health.header("x-request-id").is_some()
+
+        let nc = plasma.TestClient.get("/no-content").send()
+        assert nc.status() == 204
+        let nc_wire = plasma.serve.encode_response(nc.response).to_str()?
+        assert nc_wire.ends_with("\r\n\r\n")
+
+        let bad = plasma.TestClient.post("/items").raw_json(r#"{"name":"x","qty":0}"#).send()
+        assert bad.status() == 422
+
+        let sse = plasma.TestClient.get("/events").send()
+        assert sse.status() == 200
+        let sse_wire = plasma.serve.encode_response(sse.response).to_str()?
+        assert sse_wire.contains("transfer-encoding: chunked\r\n")
+        assert sse_wire.ends_with("0\r\n\r\n")
+    }
+}

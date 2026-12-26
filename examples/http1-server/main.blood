@@ -1,0 +1,184 @@
+/// Native HTTP/1.1 server example for Plasma.
+/// Run without arguments for an offline self-test, or pass `--serve-n <count> <port>`
+/// to bind loopback TCP and serve real HTTP/1.1 requests (used by the `llhttp` wire oracle).
+namespace http1_server
+
+@derive(Eq, Show, std.Json)
+priv struct HealthPayload {
+    status: str,
+    server: str,
+}
+
+impl plasma.Schema for HealthPayload {
+    fn schema_name() -> str { "HealthPayload" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("HealthPayload")
+            .required_field("status", plasma.JsonSchema.string())
+            .required_field("server", plasma.JsonSchema.string())
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ItemInput {
+    name: str,
+    qty: i64,
+}
+
+impl plasma.Schema for ItemInput {
+    fn schema_name() -> str { "ItemInput" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("ItemInput")
+            .required_field("name", plasma.JsonSchema.string().with_min_length(2).with_max_length(64))
+            .required_field("qty", plasma.JsonSchema.integer().with_minimum(1).with_maximum(1000))
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ItemCreated {
+    id: u64,
+    name: str,
+    qty: i64,
+}
+
+impl plasma.Schema for ItemCreated {
+    fn schema_name() -> str { "ItemCreated" }
+    fn json_schema() -> plasma.JsonSchema {
+        plasma.JsonSchema.object("ItemCreated")
+            .required_field("id", plasma.JsonSchema.integer().with_format("uint64"))
+            .required_field("name", plasma.JsonSchema.string())
+            .required_field("qty", plasma.JsonSchema.integer())
+    }
+}
+
+priv fn app_router() -> plasma.Router {
+    plasma.Router.new()
+        .with_info("Plasma HTTP/1.1 Server", "0.1.0", "Native TCP server adapter example.")
+        .route(
+            plasma.Route.get("health", "/health")
+                .summary("Health check")
+                .response_typed<HealthPayload>(200, "Healthy")
+        )
+        .route(
+            plasma.Route.get("no_content", "/no-content")
+                .summary("Empty 204 response")
+                .error_response(204, "No Content")
+        )
+        .route(
+            plasma.Route.post("create_item", "/items")
+                .summary("Create validated item")
+                .json_body<ItemInput>("Item payload")
+                .response_typed<ItemCreated>(201, "Created item")
+        )
+        .route(
+            plasma.Route.get("events", "/events")
+                .summary("Chunked SSE stream")
+                .response_sse("Server-Sent Events stream")
+        )
+        .route(
+            plasma.Route.get("ndjson", "/ndjson")
+                .summary("Chunked NDJSON stream")
+                .response_schema(200, "application/x-ndjson", plasma.JsonSchema.string(), "NDJSON stream")
+        )
+}
+
+priv layer ServerAppHandler: plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        app_router().dispatch(req) { name, ctx =>
+            try {
+                match name {
+                    "health" => plasma.Response.json(200, HealthPayload { status: "ok", server: "plasma.serve" }),
+                    "no_content" => plasma.Response.no_content(),
+                    "create_item" => {
+                        let input = plasma.Json.extract_schema<ItemInput>(ctx)?
+                        plasma.Response.json(201, ItemCreated { id: 1, name: input.name, qty: input.qty })
+                    },
+                    "events" => {
+                        let s = plasma.SseStream.new()
+                        s.retry(1000)
+                        s.emit_with_id("1", "tick", "alpha")
+                        s.emit_with_id("2", "tick", "beta")
+                        s.finish()
+                    },
+                    "ndjson" => {
+                        let s = plasma.ChunkStream.ndjson()
+                        s.write_json_line(ItemCreated { id: 1, name: "one", qty: 1 })
+                        s.write_json_line(ItemCreated { id: 2, name: "two", qty: 2 })
+                        s.finish()
+                    },
+                    _ => plasma.Response.not_found("route not found"),
+                }
+            }
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+    } catch {
+        err => std.sys.Stdio.eprintln("http1-server output error: $err"),
+    }
+}
+
+/// Runs either an offline HTTP/1.1 self-test or `--serve-n <count> <port>` on loopback TCP.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
+    let args = std.os.args()
+    let sec_cfg = plasma.SecurityHeadersConfig {}
+    let req_id_cfg = plasma.RequestIdConfig {}
+    let cors_cfg = plasma.CorsConfig {}
+    let err_cfg = plasma.ErrorConfig {}
+
+    provide {
+        plasma.RequestIdGen.Counter("http"),
+        ServerAppHandler,
+        plasma.Handler.RequestId(req_id_cfg),
+        plasma.Handler.Cors(cors_cfg),
+        plasma.Handler.SecurityHeaders(sec_cfg),
+        plasma.Handler.ErrorHandler(err_cfg),
+    } {
+        if args.len() >= 3 && args[0] == "--serve-n" {
+            let count = (try std.num.parse_u64(args[1])).ok() ?? 1u64
+            let port_u64 = (try std.num.parse_u64(args[2])).ok() ?? 0u64
+            let port = port_u64.to_u16()
+            let listener = try {
+                plasma.serve.listen_localhost(port)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("listen failed: $err")
+                    return 1u8
+                },
+            }
+            defer std.sys.Net.close_quiet(move listener)
+            let actual_port = try {
+                std.sys.Net.local_port(listener)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("local_port failed: $err")
+                    return 1u8
+                },
+            }
+            say("LISTENING $actual_port")
+            let cfg = plasma.serve.ServerConfig {
+                port: actual_port,
+                keep_alive: false,
+                max_requests_per_conn: 1,
+            }
+            try {
+                plasma.serve.serve_n(listener, count, cfg)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("serve_n failed: $err")
+                    return 1u8
+                },
+            }
+            return 0u8
+        }
+
+        let health = plasma.TestClient.get("/health").send()
+        say("GET /health -> ${health.status()} ${health.body()}")
+        let sse = plasma.TestClient.get("/events").send()
+        let wire = plasma.serve.encode_response(sse.response)
+        say("GET /events -> ${sse.status()} (chunked wire ${wire.len()} bytes)")
+        0u8
+    }
+}

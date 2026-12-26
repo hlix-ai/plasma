@@ -1,0 +1,10 @@
+/// Native HTTP/1.1 TCP server example using `plasma.serve`, keep-alive, security headers, and chunked SSE.
+Package {
+    name: "http1_server"
+    entry: "http1_server.main"
+    caps: [.Net, .Clock, .Scheduler, .Env, .Stdio]
+    deps: [
+        Dep { name: "plasma", caps: [] }
+        Dep { name: "plasma.serve", caps: [.Net, .Clock, .Scheduler] }
+    ]
+}

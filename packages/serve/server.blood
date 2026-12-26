@@ -190,6 +190,20 @@ pub fn serve_n(listener: std.os.Fd, max_requests: u64, config: ServerConfig)
     }
 }
 
+/// Accepts and serves HTTP/1.1 connections sequentially until `stop` becomes `true`.
+pub fn serve_until(listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
+    while !stop.load(.Acquire) {
+        let conn = std.sys.Net.accept(listener)?
+        let _ok = try {
+            handle_connection_with_config(move conn, config)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
 /// Accepts and serves HTTP/1.1 connections sequentially until interrupted or an accept error occurs.
 pub fn serve(listener: std.os.Fd, config: ServerConfig)
     needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {

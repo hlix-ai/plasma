@@ -36,6 +36,48 @@ test "http1 serve_n handles a simulated loopback connection offline" {
     }
 }
 
+test "http1 keep-alive serves two pipelined requests on one simulated connection" {
+    let two_reqs = "GET /first HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        EchoServerHandler,
+    } {
+        let listener = listen_localhost(8081)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8081), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, std.bytes.of_str(two_reqs))?
+        let conn = std.sys.Net.accept(listener)?
+        handle_connection_with_config(move conn, ServerConfig { port: 8081, keep_alive: true, max_requests_per_conn: 10 })?
+        let rx = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 1024)?
+        let reply = rx.to_str()?
+        assert reply.contains("connection: keep-alive\r\n")
+        assert reply.contains("echo:/first:")
+        assert reply.contains("connection: close\r\n")
+        assert reply.contains("echo:/second:")
+    }
+}
+
+test "http1 serve_until exits immediately when stop flag is already set" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+        EchoServerHandler,
+    } {
+        let listener = listen_localhost(8082)?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.sync.Atomic.new(true)
+        serve_until(listener, stop, ServerConfig { port: 8082 })?
+        assert stop.load(.Acquire)
+    }
+}
+
 test "http1 request_wants_keep_alive follows RFC 9112 version and Connection semantics" {
     let r11 = "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
     let .Complete { req: req11, .. } = parse_request(std.bytes.of_str(r11).view_of(), 1024) else {

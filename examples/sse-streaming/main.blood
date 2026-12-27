@@ -59,7 +59,7 @@ priv layer StreamAppHandler: plasma.Handler needs { EventFeed } {
                     for ev in EventFeed.since(last_id) {
                         stream.push(plasma.SseEvent {
                             id: "${ev.seq}",
-                            event: ev.topic,
+                            event: ev.topic.clone(),
                             data: std.json.encode(ev),
                         })
                     }

@@ -1,7 +1,7 @@
 /// Standalone WebAssembly cdylib bridging a Plasma API to Cloudflare Workers.
 Package {
     name: "plasma.workers.wasm"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "plasma.workers.wasm.probe"
     deps: [
         Dep { name: "plasma", source: .Path { path: "../../core" }, caps: [] }

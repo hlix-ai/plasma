@@ -1,6 +1,6 @@
 # Getting Started
 
-Plasma requires **Blood 0.0.23+**.
+Plasma requires **Blood 0.0.24+**.
 
 ## 1. Create a workspace dependency
 

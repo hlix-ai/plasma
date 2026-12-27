@@ -251,3 +251,42 @@ describe("Plasma Cloudflare Workers Wasm runtime", () => {
     assert.deepEqual(sent[1], new Uint8Array([0x00, 0xff, 0x7f]));
   });
 });
+
+it("registers connection tags from the accepted request before broadcasting", async (t) => {
+  // Node's fetch has no socket pair or 101 response. Exercise the adapter's host calls.
+  const messages = [];
+  const pair = Object.getOwnPropertyDescriptor(globalThis, "WebSocketPair");
+  globalThis.WebSocketPair = class {
+    0 = {};
+    1 = { send: (text) => messages.push(text) };
+  };
+  t.after(() => {
+    if (pair) Object.defineProperty(globalThis, "WebSocketPair", pair);
+    else delete globalThis.WebSocketPair;
+  });
+  t.mock.method(globalThis, "Response", class {
+    constructor(_body, init) { return init; }
+  });
+
+  const peers = new Map();
+  const state = {
+    acceptWebSocket(socket, tags = []) { peers.set(socket, tags); },
+    getWebSockets(tag) { return [...peers.keys()].filter((socket) => peers.get(socket).includes(tag)); },
+  };
+  const Base = createPlasmaHibernatingDO(null, {
+    tags: (request) => request.extensions.map(({ value }) => value),
+  });
+  class TestObject extends Base {
+    async _dispatchWsEvent() {
+      return JSON.stringify({
+        accepted: true,
+        request: { extensions: [{ key: "room", value: "news" }] },
+        actions: [{ target: "broadcast", tag: "news", kind: "text", text: "welcome" }],
+      });
+    }
+  }
+  const response = await new TestObject(state).fetch(new Request("https://edge.example/ws"));
+  assert.equal(response.status, 101);
+  assert.deepEqual([...peers.values()], [["news"]]);
+  assert.deepEqual(messages, ["welcome"]);
+});

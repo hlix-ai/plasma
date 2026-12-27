@@ -18,3 +18,21 @@ blood build --target wasm32-unknown-unknown --emit cdylib --opt z -o ../plasma.w
 ```sh
 BLOOD_WASM_PATH=/path/to/plasma.wasm node --test packages/workers/tests/worker_host.test.mjs
 ```
+
+## Tagged WebSocket broadcasts
+
+Pass a synchronous `tags` function to `createPlasmaHibernatingDO` when your handler
+uses `WsAction.Broadcast` with a tag. It receives the enriched request accepted
+by `on_connect`. Derive membership from the data your handler verified.
+
+```js
+export const Chat = createPlasmaHibernatingDO(mod, {
+  tags: request => request.extensions
+    .filter(entry => entry.key === "chat.room")
+    .map(entry => entry.value)
+})
+```
+
+The adapter registers these tags before delivering initial actions. With no
+function, connections have no tags. Cloudflare allows [up to 10 tags of 256
+characters each](https://developers.cloudflare.com/durable-objects/api/state/#acceptwebsocket).

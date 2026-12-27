@@ -382,8 +382,10 @@ export function createPlasmaWorker(wasmModule, options = {}) {
  * Creates a Cloudflare Workers Hibernating WebSocket Durable Object class backed by `plasma_ws_event`,
  * preserving negotiated `Sec-WebSocket-Protocol`, enriched `Request` principal attachments, and
  * peer-targeted / broadcast message delivery via `state.getWebSockets(tag)`.
+ * Optional `tags(request)` selects tags from the request returned by `on_connect`.
+ * https://developers.cloudflare.com/durable-objects/api/state/#acceptwebsocket
  */
-export function createPlasmaHibernatingDO(wasmModule) {
+export function createPlasmaHibernatingDO(wasmModule, { tags } = {}) {
   return class PlasmaHibernatingWebSocketDO {
     constructor(state, env = {}) {
       this.state = state;
@@ -423,7 +425,7 @@ export function createPlasmaHibernatingDO(wasmModule) {
       if (typeof WebSocketPair === "function") {
         const pair = new WebSocketPair();
         const [client, server] = Object.values(pair);
-        this.state.acceptWebSocket(server);
+        this.state.acceptWebSocket(server, tags?.(persistedReq) ?? []);
         if (typeof server.serializeAttachment === "function") {
           server.serializeAttachment(persistedReq);
         }

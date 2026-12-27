@@ -9,21 +9,21 @@
 <p><strong>A FastAPI-inspired, Blood-native web framework — compile-time DI, OpenAPI 3.1, async HTTP/1.1, and Cloudflare Workers Wasm.</strong></p>
 
 <p>
-  [![docs](https://img.shields.io/badge/docs-plasma.hlix.ai-E40017?style=flat-square)](https://plasma.hlix.ai)
-  [![Blood](https://img.shields.io/badge/Blood-0.0.24+-FF7A00?style=flat-square)](https://github.com/anomalyco/blood)
-  [![CI](https://img.shields.io/github/actions/workflow/status/hlix-ai/plasma/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/hlix-ai/plasma/actions/workflows/ci.yml)
-  [![blood--scanner](https://img.shields.io/badge/blood--scanner-86%2F100%20B-FFCC00?style=flat-square)](https://plasma.hlix.ai)
-  [![license](https://img.shields.io/badge/license-MIT-0B0B0C?style=flat-square)](LICENSE)
+  <a href="https://plasma.hlix.ai"><img src="https://img.shields.io/badge/docs-plasma.hlix.ai-E40017?style=flat-square" alt="docs" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.24+-FF7A00?style=flat-square" alt="Blood" /></a>
+  <a href="https://github.com/hlix-ai/plasma/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hlix-ai/plasma/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI" /></a>
+  <a href="https://plasma.hlix.ai"><img src="https://img.shields.io/badge/blood--scanner-86%2F100%20B-FFCC00?style=flat-square" alt="blood-scanner" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B0B0C?style=flat-square" alt="license" /></a>
 </p>
 
 <p>
-  [Quickstart](#quickstart) ·
-  [Features](#features) ·
-  [Packages](#workspace-packages) ·
-  [Docs](https://plasma.hlix.ai/#docs) ·
-  [Blood Stack](#part-of-the-hlix-open-source-blood-stack)
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#workspace-packages">Packages</a> ·
+  <a href="https://plasma.hlix.ai/#docs">Docs</a> ·
+  <a href="#part-of-the-hlix-open-source-blood-stack">Blood Stack</a>
   <br/>
-  ⭐ [Support us with a star on GitHub](https://github.com/hlix-ai/plasma)
+  ⭐ <a href="https://github.com/hlix-ai/plasma">Support us with a star on GitHub</a>
 </p>
 
 </div>

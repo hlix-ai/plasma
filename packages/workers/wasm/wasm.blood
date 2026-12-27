@@ -294,7 +294,7 @@ priv layer EdgeAppHandler: plasma.Handler needs { plasma.workers.HostKv, plasma.
                             let q = plasma.Query.from_ctx(ctx)?
                             let out: Vec<QueryPairOut> = []
                             for pair in q.pairs {
-                                out.push(QueryPairOut { k: pair.0, v: pair.1 })
+                                out.push(QueryPairOut { k: pair.0.clone(), v: pair.1.clone() })
                             }
                             plasma.Response.json(200, QueryEchoOut { pairs: move out })
                         },

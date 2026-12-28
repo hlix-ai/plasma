@@ -10,7 +10,7 @@
 
 <p>
   <a href="https://plasma.hlix.ai"><img src="https://img.shields.io/badge/docs-plasma.hlix.ai-E40017?style=flat-square" alt="docs" /></a>
-  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.25+-FF7A00?style=flat-square" alt="Blood" /></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/Blood-0.0.26+-FF7A00?style=flat-square" alt="Blood" /></a>
   <a href="https://github.com/hlix-ai/plasma/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/hlix-ai/plasma/ci.yml?branch=main&amp;style=flat-square&amp;label=CI" alt="CI" /></a>
   <a href="https://plasma.hlix.ai"><img src="https://img.shields.io/badge/blood--scanner-86%2F100%20B-FFCC00?style=flat-square" alt="blood-scanner" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B0B0C?style=flat-square" alt="license" /></a>
@@ -30,7 +30,7 @@
 
 # Plasma
 
-A FastAPI-inspired, **Blood-native** web framework for Blood 0.0.25+ — no third-party dependencies, zero hidden global state, compile-time ownership, typed effects, automatic OpenAPI 3.1, and edge/Wasm compatibility.
+A FastAPI-inspired, **Blood-native** web framework for Blood 0.0.26+ — no third-party dependencies, zero hidden global state, compile-time ownership, typed effects, automatic OpenAPI 3.1, and edge/Wasm compatibility.
 
 ## Why Plasma drops `Depends()`
 

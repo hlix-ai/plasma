@@ -7,7 +7,7 @@ Plasma is designed around Blood's core strengths: compile-time ownership with ze
 ```mermaid
 flowchart LR
     Core["packages/core (plasma)\ncaps: []"]
-    Serve["packages/serve (plasma.serve)\ncaps: [.Net, .Clock, .Scheduler, .Process]"]
+    Serve["packages/serve (plasma.serve)\non Blood's http package\ncaps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"]
     Static["packages/static (plasma.static)\ncaps: [.Fs]"]
     Workers["packages/workers (plasma.workers)\ncaps: []"]
     Wasm["packages/workers/wasm\nwasm32-unknown-unknown cdylib"]
@@ -78,5 +78,5 @@ Blood forbids storing capturing closures in structs/Vecs and forbids concrete `f
 `Response` carries both `body: str` and `chunks: Vec<str>` with `is_stream: bool`. That keeps streaming pure and testable:
 
 - `TestClient` inspects both `sse_events()` and raw `chunks()`.
-- `plasma.serve` serializes `is_stream` responses with `Transfer-Encoding: chunked`.
+- `plasma.serve` sends `is_stream` responses with `Transfer-Encoding: chunked`, one chunk at a time, through Blood's official `http` package.
 - `plasma.workers` emits a metadata `ResponseEnvelope` followed by individual `EdgeSink.emit_chunk` calls, which `runtime.mjs` pipes straight into a Web Streams `TransformStream`.

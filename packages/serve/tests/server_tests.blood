@@ -1,11 +1,163 @@
-/// Offline server tests using `std.sim.NetEnv` (no real OS sockets opened).
+/// Tests that run the whole server on real loopback sockets.
 namespace plasma.serve
 
-priv layer EchoServerHandler: plasma.Handler {
+/// Records what the WebSocket handler saw at the end of each session.
+priv shareable service Closed {
+    fn add(line: str);
+    fn all() -> Vec<str>;
+}
+
+priv layer ClosedMem: Closed {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn add(line: str) { lines.with { mut l => l.push(line.clone()) } }
+    fn all() -> Vec<str> { lines.with { mut l => l.clone() } }
+}
+
+priv layer AppHandler: plasma.Handler needs { std.tasks.Tasks } {
     fn handle(req: plasma.Request) -> plasma.Response {
-        plasma.Response.ok("echo:${req.path_only()}:${req.body}")
+        match req.path_only() {
+            "/slow" => {
+                pause(400)
+                plasma.Response.ok("slow")
+            },
+            "/stream" => {
+                let s = plasma.ChunkStream.new("text/plain")
+                s.write("ab")
+                s.write("cde")
+                s.finish()
+            },
+            path => plasma.Response.ok("echo:$path:${req.body}"),
+        }
     }
 }
+
+/// Answers text with the principal's id, and refuses the path `/no`.
+priv layer AppWs: plasma.WsHandler needs { Closed } {
+    fn on_connect(req: plasma.Request) -> Result<plasma.WsConnectResult, plasma.HttpError> {
+        if req.path_only() == "/no" { return .Err(plasma.HttpError.custom(403, "forbidden", "no")) }
+        let accepted = plasma.WsConnectResult.accept(req.clone())
+        if req.path_only() == "/greet" { accepted.actions.push(.Send(.Text("welcome"))) }
+        if req.path_only() == "/bye" { accepted.actions.push(.Close { code: 4000u16, reason: "bye" }) }
+        .Ok(accepted)
+    }
+    fn on_message(req: plasma.Request, msg: plasma.WsMessage) -> Vec<plasma.WsAction> {
+        let who = match req.principal { .Some(p) => p.id.clone(), .None => "anon" }
+        match msg {
+            .Text("flood") => {
+                let big = "x".repeat(65_000)
+                let out: Vec<plasma.WsAction> = []
+                for _ in 0..400 { out.push(.Send(.Text(big.clone()))) }
+                out
+            },
+            .Text("close") => [.Close { code: 4001u16, reason: "asked" }],
+            .Text(t) => [.Send(.Text("$who:$t"))],
+            .Binary(b) => [.Send(.Binary(b.clone()))],
+            // No Pong here: the server must still send its own.
+            .Ping(_) => [.Send(.Text("saw-ping"))],
+            .Close { code, reason } => [.Close { code, reason: reason.clone() }],
+            _ => [],
+        }
+    }
+    fn on_close(req: plasma.Request, code: u16, reason: str) { Closed.add("${req.path_only()} $code $reason") }
+}
+
+/// Runs the server on a free port while `client` runs, then stops it.
+@inline
+priv fn with_server(websockets: bool, config: ServerConfig, client: |u16| -> () fails E)
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, E } {
+    let listener = listen_localhost(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { serve_any(websockets, listener, stop, config)? }
+        defer { let _ = server.join() }
+        defer stop.store(true, .Release)
+        client(port)?
+    }
+}
+
+priv fn serve_any(websockets: bool, listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    if websockets { serve_until_async_ws(listener, stop, config)? } else { serve_until_async(listener, stop, config)? }
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } {
+    try { std.tasks.sleep(std.time.millis(ms))? } catch { std.tasks.Cancelled => return }
+}
+
+priv fn ms_since(start_ns: u64) -> u64 { (std.perf.now_ns() - start_ns) / 1_000_000u64 }
+
+priv fn connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+/// Reads until the server closes or `enough` is true.
+priv fn read_while(c: std.os.Fd, enough: |[u8]| -> bool) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    while !enough(rx.view_of()) {
+        if std.sys.Net.recv_upto(c, mut rx, 65_536)? == 0 { break }
+    }
+    rx.view_of().to_vec()
+}
+
+/// Sends `wire` on a new connection and reads until the server closes it.
+priv fn exchange_raw(port: u16, wire: [u8]) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = connect(port)?
+    defer std.sys.Net.close_quiet(move c)
+    std.sys.Net.send(c, wire)?
+    read_while(c, { _ => false })?
+}
+
+priv fn get(port: u16, path: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = "GET $path HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+    std.text.from_utf8_lossy(exchange_raw(port, std.bytes.of_str(wire))?)
+}
+
+/// Sends `n` requests one after the other and counts the good answers.
+priv fn get_many(port: u16, path: str, n: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let good: u64 = 0
+    for _ in 0..n {
+        if get(port, path)?.ends_with("echo:$path:") { good += 1 }
+    }
+    good
+}
+
+priv const MASK: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+
+priv fn upgrade_wire(path: str, extra: str = "") -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("GET $path HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n$extra\r\n")
+    out
+}
+
+priv fn head_end(wire: [u8]) -> Option<u64> {
+    for i in 3..wire.len() {
+        if wire[i - 3] == '\r' && wire[i - 2] == '\n' && wire[i - 1] == '\r' && wire[i] == '\n' { return .Some(i - 3) }
+    }
+    .None
+}
+
+/// The response head and the WebSocket messages after it.
+priv fn split_ws(wire: [u8]) -> (str, Vec<plasma.WsMessage>) {
+    let out: Vec<plasma.WsMessage> = []
+    let text = std.text.from_utf8_lossy(wire)
+    let .Some(end) = head_end(wire) else { return (text, out) }
+    let head = std.text.from_utf8_lossy(wire[0..end])
+    let at = end + 4
+    while plasma.ws_decode_frame(wire[at..wire.len()], 1_048_576, false) is .Frame { frame, consumed } {
+        if frame.to_message() is .Ok(msg) { out.push(msg) }
+        at += consumed
+    }
+    (head, out)
+}
+
+priv fn ws_count(wire: [u8]) -> u64 { split_ws(wire).1.len() }
+
+priv fn text_frame(t: str) -> Vec<u8> { plasma.WsMessage.Text(t.clone()).encode_client(MASK).view_of().to_vec() }
 
 test "system clock layer converts monotonic nanoseconds to milliseconds" {
     provide { std.sys.Clock.Fixed, SystemClock } {
@@ -13,152 +165,361 @@ test "system clock layer converts monotonic nanoseconds to milliseconds" {
     }
 }
 
-test "http1 serve_n handles a simulated loopback connection offline" {
-    let raw_req = "POST /ping HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"
-    provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        EchoServerHandler,
-    } {
-        let listener = listen_localhost(8080)?
-        defer std.sys.Net.close_quiet(move listener)
-        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8080), .None)?
-        defer std.sys.Net.close_quiet(move client)
-        std.sys.Net.send(client, std.bytes.of_str(raw_req))?
-        serve_n(listener, 1, ServerConfig { port: 8080 })?
-        let rx = std.bytes.Bytes.with_capacity(512)
-        let _ = std.sys.Net.recv_upto(client, mut rx, 512)?
-        let reply = rx.to_str()?
-        assert reply.starts_with("HTTP/1.1 200 OK\r\n")
-        assert reply.ends_with("echo:/ping:hello")
+test "keep-alive answers pipelined requests in order and streams end with a last chunk" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, AppHandler, NoWebSockets } {
+        with_server(false, ServerConfig { max_concurrency: 2 }, { port =>
+            let two = "GET /a HTTP/1.1\r\nHost: a\r\n\r\nPOST /b HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            let reply = std.text.from_utf8_lossy(exchange_raw(port, std.bytes.of_str(two))?)
+            assert reply.split("HTTP/1.1 200 OK\r\n").len() == 3
+            assert reply.contains("echo:/a:")
+            assert reply.ends_with("echo:/b:ok")
+
+            assert get(port, "/stream")?.ends_with("\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n")
+
+            // Without WebSockets, an upgrade request is an ordinary request.
+            let plain = std.text.from_utf8_lossy(exchange_raw(port, upgrade_wire("/ws", "Connection: close\r\n").view_of())?)
+            assert plain.contains("echo:/ws:")
+        })?
     }
 }
 
-test "http1 keep-alive serves two pipelined requests on one simulated connection" {
-    let two_reqs = "GET /first HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        EchoServerHandler,
-    } {
-        let listener = listen_localhost(8081)?
-        defer std.sys.Net.close_quiet(move listener)
-        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8081), .None)?
-        defer std.sys.Net.close_quiet(move client)
-        std.sys.Net.send(client, std.bytes.of_str(two_reqs))?
-        let conn = std.sys.Net.accept(listener)?
-        handle_connection_with_config(move conn, ServerConfig { port: 8081, keep_alive: true, max_requests_per_conn: 10 })?
-        let rx = std.bytes.Bytes.with_capacity(1024)
-        let _ = std.sys.Net.recv_upto(client, mut rx, 1024)?
-        let reply = rx.to_str()?
-        assert reply.contains("connection: keep-alive\r\n")
-        assert reply.contains("echo:/first:")
-        assert reply.contains("connection: close\r\n")
-        assert reply.contains("echo:/second:")
+test "keep_alive false closes after one answer" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, AppHandler, NoWebSockets } {
+        with_server(false, ServerConfig { max_concurrency: 1, keep_alive: false }, { port =>
+            let reply = std.text.from_utf8_lossy(exchange_raw(port, std.bytes.of_str("GET /a HTTP/1.1\r\nHost: a\r\n\r\n"))?)
+            assert reply.contains("Connection: close\r\n")
+            assert reply.ends_with("echo:/a:")
+        })?
     }
 }
 
-test "http1 serve_until exits immediately when stop flag is already set" {
-    provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        EchoServerHandler,
-    } {
-        let listener = listen_localhost(8082)?
-        defer std.sys.Net.close_quiet(move listener)
-        let stop = std.sync.Atomic.new(true)
-        serve_until(listener, stop, ServerConfig { port: 8082 })?
-        assert stop.load(.Acquire)
+test "slow handlers run at the same time and do not stop fast ones" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, AppHandler, NoWebSockets } {
+        with_server(false, ServerConfig { max_concurrency: 16 }, { port =>
+            let started = std.perf.now_ns()
+            let slow_ok = scope {
+                let slow: Vec<std.tasks.Task<str, std.sys.IoError>> = []
+                for _ in 0..8 { slow.push(fork { get(port, "/slow")? }) }
+                let fast = try get_many(port, "/fast", 20)
+                let fast_ms = ms_since(started)
+                let ok: u64 = 0
+                slow.drain_with { move t => if t.join() is .Ok(_) { ok += 1 } }
+                assert fast is .Ok(20)
+                assert fast_ms < 350
+                ok
+            }
+            assert slow_ok == 8
+            // One after the other, they would need 3200 ms.
+            assert ms_since(started) < 1_600
+        })?
     }
 }
 
-test "http1 request_wants_keep_alive follows RFC 9112 version and Connection semantics" {
-    let r11 = "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
-    let .Complete { req: req11, .. } = parse_request(std.bytes.of_str(r11).view_of(), 1024) else {
-        assert false
-        return
+/// Sends `slow` slow requests and then one fast one before any server runs, and starts `workers`
+/// servers. Returns how long the fast request waited.
+priv fn fast_wait_ms(slow: u64, workers: u32) -> u64
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let listener = listen_localhost(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let stop = std.sync.Atomic.new(false)
+    let clients: Vec<std.os.Fd> = []
+    defer clients.drain_with { move c => std.sys.Net.close_quiet(move c) }
+    for i in 0..(slow + 1) {
+        let c = connect(port)?
+        defer clients.push(move c)
+        let path = if i < slow { "/slow" } else { "/fast" }
+        std.sys.Net.send(c, "GET $path HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")?
     }
-    assert request_wants_keep_alive(std.bytes.of_str(r11).view_of(), req11)
-
-    let r11_close = "GET /a HTTP/1.1\r\nConnection: close\r\n\r\n"
-    let .Complete { req: req11c, .. } = parse_request(std.bytes.of_str(r11_close).view_of(), 1024) else {
-        assert false
-        return
-    }
-    assert !request_wants_keep_alive(std.bytes.of_str(r11_close).view_of(), req11c)
-
-    let r10 = "GET /a HTTP/1.0\r\n\r\n"
-    let .Complete { req: req10, .. } = parse_request(std.bytes.of_str(r10).view_of(), 1024) else {
-        assert false
-        return
-    }
-    assert !request_wants_keep_alive(std.bytes.of_str(r10).view_of(), req10)
-
-    let r10_ka = "GET /a HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"
-    let .Complete { req: req10k, .. } = parse_request(std.bytes.of_str(r10_ka).view_of(), 1024) else {
-        assert false
-        return
-    }
-    assert request_wants_keep_alive(std.bytes.of_str(r10_ka).view_of(), req10k)
-}
-
-test "http1 keep-alive serves multiple pipelined requests on one socket and closes on Connection: close" {
-    let pipelined = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nPOST /second HTTP/1.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-    provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        EchoServerHandler,
-    } {
-        let listener = listen_localhost(8081)?
-        defer std.sys.Net.close_quiet(move listener)
-        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8081), .None)?
-        defer std.sys.Net.close_quiet(move client)
-        std.sys.Net.send(client, std.bytes.of_str(pipelined))?
-        let conn = std.sys.Net.accept(listener)?
-        handle_connection_with_config(move conn, ServerConfig { port: 8081, keep_alive: true })?
-        let rx = std.bytes.Bytes.with_capacity(1024)
-        let _ = std.sys.Net.recv_upto(client, mut rx, 1024)?
-        let reply = rx.to_str()?
-        assert reply.contains("connection: keep-alive\r\n")
-        assert reply.contains("echo:/first:")
-        assert reply.contains("connection: close\r\n")
-        assert reply.ends_with("echo:/second:ok")
+    scope {
+        let server = fork { serve_any(false, listener, stop, ServerConfig { max_concurrency: workers })? }
+        defer { let _ = server.join() }
+        defer stop.store(true, .Release)
+        let started = std.perf.now_ns()
+        let _ = read_while(clients[slow], { _ => false })?
+        ms_since(started)
     }
 }
 
-test "http1 serve_n_async handles multiple connections via structured async tasks" {
-    let req1 = "GET /one HTTP/1.1\r\nConnection: close\r\n\r\n"
-    let req2 = "GET /two HTTP/1.1\r\nConnection: close\r\n\r\n"
-    provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.NetEnv,
-        std.tasks.PoolTasks,
-        EchoServerHandler,
-    } {
-        let listener = listen_localhost(8082)?
+test "a fast request that arrives together with slow ones does not wait for them" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, AppHandler, NoWebSockets } {
+        // Without one connection per server, most of these runs wait 400 ms or more.
+        for _ in 0..4 {
+            assert fast_wait_ms(7, 8)? < 300
+            assert fast_wait_ms(15, 16)? < 300
+        }
+    }
+}
+
+test "a request that stops halfway gets 408" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, AppHandler, NoWebSockets } {
+        with_server(false, ServerConfig { max_concurrency: 1, read_timeout_ms: 100 }, { port =>
+            let reply = exchange_raw(port, std.bytes.of_str("POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\nhi"))?
+            assert std.text.from_utf8_lossy(reply).starts_with("HTTP/1.1 408 ")
+        })?
+    }
+}
+
+test "shutdown lets a running request finish" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, AppHandler, NoWebSockets } {
+        let listener = listen_localhost(0)?
         defer std.sys.Net.close_quiet(move listener)
-        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(8082), .None)?
-        defer std.sys.Net.close_quiet(move c1)
-        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(8082), .None)?
-        defer std.sys.Net.close_quiet(move c2)
-        std.sys.Net.send(c1, std.bytes.of_str(req1))?
-        std.sys.Net.send(c2, std.bytes.of_str(req2))?
-        serve_n_async(listener, 2, ServerConfig { port: 8082, keep_alive: true, max_concurrency: 4 })
-        let rx1 = std.bytes.Bytes.with_capacity(512)
-        let _ = std.sys.Net.recv_upto(c1, mut rx1, 512)?
-        let rx2 = std.bytes.Bytes.with_capacity(512)
-        let _ = std.sys.Net.recv_upto(c2, mut rx2, 512)?
-        assert rx1.to_str()?.ends_with("echo:/one:")
-        assert rx2.to_str()?.ends_with("echo:/two:")
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        let reply = scope {
+            let server = fork { serve_any(false, listener, stop, ServerConfig { max_concurrency: 2 })? }
+            let slow = fork { get(port, "/slow")? }
+            pause(100)
+            stop.store(true, .Release)
+            let got = slow.join().ok() ?? "failed"
+            assert server.join() is .Ok(_)
+            got
+        }
+        assert reply.ends_with("slow")
+    }
+}
+
+test "websocket echoes frames, negotiates a subprotocol, keeps the principal, and always sends Pong" {
+    let bearer: Map<str, plasma.Principal> = Map.new()
+    bearer.insert("tok", plasma.Principal { id: "alice" })
+    let keys: Map<str, plasma.Principal> = Map.new()
+    let protos: Vec<str> = ["hlix-remote"]
+    provide {
+        std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ClosedMem,
+        plasma.Auth.StaticTokens(bearer, keys), AppHandler, AppWs,
+        plasma.WsHandler.Subprotocol(protos), plasma.WsHandler.BearerAuth(plasma.BearerAuthConfig {}),
+    } {
+        with_server(true, ServerConfig { max_concurrency: 2 }, { port =>
+            let tx = upgrade_wire("/ws", "Authorization: Bearer tok\r\nSec-WebSocket-Protocol: hlix-remote\r\n")
+            tx.push_bytes(text_frame("hi"))
+            tx.push_bytes(plasma.WsMessage.Binary([0x00u8, 0xFFu8]).encode_client(MASK).view_of())
+            tx.push_bytes(plasma.WsMessage.Ping([9u8, 8u8]).encode_client(MASK).view_of())
+            tx.push_bytes(plasma.WsMessage.Close { code: 1000u16, reason: "ok" }.encode_client(MASK).view_of())
+            let (head, msgs) = split_ws(exchange_raw(port, tx.view_of())?)
+            let low = std.text.lower(head)
+            assert low.starts_with("http/1.1 101 ")
+            assert head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+            assert low.contains("connection: upgrade")
+            assert low.contains("sec-websocket-protocol: hlix-remote")
+            assert msgs == [
+                .Text("alice:hi"),
+                .Binary([0x00u8, 0xFFu8]),
+                .Pong([9u8, 8u8]),
+                .Text("saw-ping"),
+                .Close { code: 1000u16, reason: "ok" },
+            ]
+            assert get(port, "/http")?.ends_with("echo:/http:")
+        })?
+        assert Closed.all() == ["/ws 1000 ok"]
+    }
+}
+
+test "websocket handler can refuse, greet, close at once, and close later" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ClosedMem, AppHandler, AppWs } {
+        with_server(true, ServerConfig { max_concurrency: 2 }, { port =>
+            let refused = std.text.from_utf8_lossy(exchange_raw(port, upgrade_wire("/no", "Connection: close\r\n").view_of())?)
+            assert refused.starts_with("HTTP/1.1 403 ")
+
+            let greet = upgrade_wire("/greet")
+            greet.push_bytes(text_frame("close"))
+            assert split_ws(exchange_raw(port, greet.view_of())?).1 == [.Text("welcome"), .Close { code: 4001u16, reason: "asked" }]
+
+            assert split_ws(exchange_raw(port, upgrade_wire("/bye").view_of())?).1 == [.Close { code: 4000u16, reason: "bye" }]
+        })?
+    }
+}
+
+test "websocket joins fragments and closes on protocol errors and oversized messages" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ClosedMem, AppHandler, AppWs } {
+        with_server(true, ServerConfig { max_concurrency: 2, max_request_bytes: 10 }, { port =>
+            // Clears FIN on the first frame, and makes the second a continuation.
+            let first = text_frame("he")
+            first[0] = 0x01u8
+            let last = text_frame("llo")
+            last[0] = 0x80u8
+            let tx = upgrade_wire("/ws")
+            tx.push_bytes(first)
+            tx.push_bytes(last)
+            tx.push_bytes(text_frame("close"))
+            assert split_ws(exchange_raw(port, tx.view_of())?).1[0] == .Text("anon:hello")
+
+            let cases: Vec<(Vec<Vec<u8>>, u16)> = [
+                ([last.clone()], 1002u16),
+                ([first.clone(), first.clone()], 1002u16),
+                ([first.clone(), text_frame("a")], 1002u16),
+                ([plasma.WsMessage.Text("unmasked").encode_server().view_of().to_vec()], 1002u16),
+                ([text_frame("more than ten bytes")], 1009u16),
+            ]
+            for (frames, want) in cases {
+                let bad = upgrade_wire("/ws")
+                for f in frames { bad.push_bytes(f) }
+                let (_, msgs) = split_ws(exchange_raw(port, bad.view_of())?)
+                assert msgs.len() == 1
+                assert msgs[0] is .Close { code, .. } && code == want
+            }
+
+            let long = upgrade_wire("/ws")
+            let part = text_frame("123456")
+            part[0] = 0x01u8
+            long.push_bytes(part)
+            part[0] = 0x80u8
+            long.push_bytes(part)
+            assert split_ws(exchange_raw(port, long.view_of())?).1[0] is .Close { code: 1009u16, .. }
+        })?
+    }
+}
+
+test "websocket sessions over max_concurrency close with 1013, and a free place is used again" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ClosedMem, AppHandler, AppWs } {
+        with_server(true, ServerConfig { max_concurrency: 1 }, { port =>
+            {
+                let c = connect(port)?
+                defer std.sys.Net.close_quiet(move c)
+                std.sys.Net.send(c, upgrade_wire("/greet").view_of())?
+                let _ = read_while(c, { w => ws_count(w) == 1 })?
+                assert split_ws(exchange_raw(port, upgrade_wire("/greet").view_of())?).1 == [.Close { code: 1013u16, reason: "server is busy" }]
+                assert get(port, "/still-up")?.ends_with("echo:/still-up:")
+            }
+            // The first client left, so its place becomes free.
+            let ok = false
+            for _ in 0..50 {
+                let again = upgrade_wire("/greet")
+                again.push_bytes(text_frame("close"))
+                ok = split_ws(exchange_raw(port, again.view_of())?).1[0] == .Text("welcome")
+                if ok { break }
+                pause(20)
+            }
+            assert ok
+        })?
+        assert Closed.all()[0] == "/greet 1006 "
+    }
+}
+
+test "websocket idle timeout closes with 1001" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ClosedMem, AppHandler, AppWs } {
+        with_server(true, ServerConfig { max_concurrency: 1, ws_idle_timeout_ms: 100 }, { port =>
+            assert split_ws(exchange_raw(port, upgrade_wire("/ws").view_of())?).1 == [.Close { code: 1001u16, reason: "idle timeout" }]
+        })?
+        assert Closed.all() == ["/ws 1001 idle timeout"]
+    }
+}
+
+/// Asks for about 26 MB and never reads it, so the server blocks while it sends.
+priv fn stuck_client(port: u16) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let c = connect(port)?
+    defer std.sys.Net.close_quiet(move c)
+    let tx = upgrade_wire("/stuck")
+    tx.push_bytes(text_frame("flood"))
+    std.sys.Net.send(c, tx.view_of())?
+    pause(2_500)
+}
+
+test "shutdown closes open websockets with 1001 and cuts off a client that does not read" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, ClosedMem, AppHandler, AppWs } {
+        let listener = listen_localhost(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let server = fork { serve_any(true, listener, stop, ServerConfig { max_concurrency: 2, drain_timeout_ms: 500 })? }
+            let polite = fork { exchange_raw(port, upgrade_wire("/polite").view_of())? }
+            let stuck = fork { stuck_client(port)? }
+            pause(300)
+            let stopping = std.perf.now_ns()
+            stop.store(true, .Release)
+            assert server.join() is .Ok(_)
+            let took = ms_since(stopping)
+            assert took >= 400
+            assert took < 1_500
+            let wire = polite.join().ok() ?? []
+            assert split_ws(wire).1 == [.Close { code: 1001u16, reason: "server shutting down" }]
+            let _ = stuck.join()
+        }
+        let closed = Closed.all()
+        assert closed.contains("/polite 1001 server shutting down")
+        assert closed.contains("/stuck 1006 ")
+    }
+}
+
+test "both signal servers stop when a signal arrives" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+        ClosedMem, AppHandler, AppWs,
+    } {
+        for websockets in [false, true] {
+            let listener = listen_localhost(0)?
+            defer std.sys.Net.close_quiet(move listener)
+            let signals = std.sys.Signals.open([.Term])?
+            std.sys.Signals.Test.inject(.Term)
+            let config = ServerConfig { max_concurrency: 2 }
+            let served = if websockets { try serve_on_signals_ws(listener, signals, config) } else { try serve_on_signals(listener, signals, config) }
+            std.sys.Signals.close(move signals)?
+            assert served is .Ok(_)
+        }
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+/// The real poll service, but the first queue cannot open.
+priv layer FirstPollFails: std.sys.Poll needs { std.sys.Poll } {
+    let opened: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        if opened.fetch_add(1u64, .AcqRel) == 0 { fail std.sys.IoError { kind: .Denied, path: "poll" } }
+        std.sys.Poll.open()?
+    }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+test "when one server fails, all of them stop and the error is reported" {
+    let listener = provide { std.sys.Net.Live } { listen_localhost(0)? }
+    defer { provide { std.sys.Net.Live } { std.sys.Net.close_quiet(move listener) } }
+    for websockets in [false, true] {
+        provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, FirstPollFails, std.sys.Clock.Live, ClosedMem, AppHandler, AppWs } {
+            let config = ServerConfig { max_concurrency: 3 }
+            let served = if websockets { try serve_async_ws(listener, config) } else { try serve_async(listener, config) }
+            assert served is .Err(std.sys.IoError { kind: .Denied, .. })
+        }
+    }
+}
+
+test "listen helpers bind free ports" {
+    provide { std.sys.Net.Live } {
+        let a = listen_any(0)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = listen_any_v6(0)?
+        defer std.sys.Net.close_quiet(move b)
+        let c = listen_addr(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move c)
+        assert std.sys.Net.local_port(a)? > 0
+        assert std.sys.Net.local_port(b)? > 0
+        assert std.sys.Net.local_port(c)? > 0
+    }
+}
+
+test "a timeout of zero turns the request deadlines off" {
+    let off = serve_options(ServerConfig { read_timeout_ms: 0 }).config
+    assert off.idle_ms == std.u64.MAX
+    assert off.read_progress_ms == 0
+    let on = serve_options(ServerConfig {}).config
+    assert on.idle_ms == 15_000
+    assert on.read_progress_ms == 10_000
+}
+
+test "worker_count stays inside the thread limit" {
+    provide { std.tasks.PoolTasks } {
+        assert worker_count(ServerConfig { max_concurrency: 0 }) == 1
+        assert worker_count(ServerConfig { max_concurrency: 4 }) == 4
+        assert worker_count(ServerConfig { max_concurrency: 1_000_000 }) * 3 < std.tasks.Tasks.carrier_limit()
     }
 }

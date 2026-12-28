@@ -2,9 +2,9 @@
 Package {
     name: "http1_server"
     entry: "http1_server.main"
-    caps: [.Net, .Clock, .Scheduler, .Process, .Env, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "plasma", caps: [] }
-        Dep { name: "plasma.serve", caps: [.Net, .Clock, .Scheduler, .Process] }
+        Dep { name: "plasma.serve", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

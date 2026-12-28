@@ -1,0 +1,228 @@
+/// Live Server-Sent Events and chunked streams written straight to an open TCP socket.
+namespace plasma.serve
+
+/// Incremental server-push SSE writer streaming live events directly over an open TCP socket.
+/// Linear so the underlying `std.os.Fd` is always closed cleanly via `finish` or `close`.
+pub linear struct LiveSseWriter {
+    priv conn: std.os.Fd,
+    priv finished: bool,
+}
+
+/// Begins a live chunked `text/event-stream` response on `conn`.
+pub fn LiveSseWriter.begin(move conn: std.os.Fd, status: u16, extra_headers: [plasma.Header]) -> LiveSseWriter
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let headers: Vec<plasma.Header> = [
+        plasma.Header { name: "content-type", value: "text/event-stream; charset=utf-8" },
+        plasma.Header { name: "cache-control", value: "no-cache" },
+        plasma.Header { name: "x-accel-buffering", value: "no" },
+    ]
+    for h in extra_headers {
+        headers.push(h.clone())
+    }
+    let resp = plasma.Response { status, headers: move headers, is_stream: true }
+    let head = encode_response_head(resp)
+    let send_err: Option<std.sys.IoError> = try {
+        std.sys.Net.send(conn, head.view_of())?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if send_err is .Some(err) {
+        std.sys.Net.close_quiet(move conn)
+        fail err
+    }
+    LiveSseWriter { conn: move conn, finished: false }
+}
+
+/// Writes an encoded `SseEvent` frame immediately over `w`.
+pub fn LiveSseWriter.send_event(w: LiveSseWriter, ev: plasma.SseEvent)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    w.send_chunk(std.bytes.of_str(ev.encode()))?
+}
+
+/// Writes an SSE keep-alive comment line immediately over `w`.
+pub fn LiveSseWriter.send_comment(w: LiveSseWriter, text: str)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    w.send_event(plasma.sse_comment(text))?
+}
+
+/// Writes raw bytes as a single HTTP/1.1 chunked frame over `w`.
+pub fn LiveSseWriter.send_chunk(w: LiveSseWriter, data: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    if w.finished || data.is_empty() { return }
+    let frame = encode_chunk_frame(data)
+    std.sys.Net.send(w.conn, frame.view_of())?
+}
+
+/// Sends the terminating zero-length chunk and returns the underlying socket.
+pub fn LiveSseWriter.finish(move w: LiveSseWriter) -> std.os.Fd
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let LiveSseWriter { conn, finished } = move w
+    if !finished {
+        let send_err: Option<std.sys.IoError> = try {
+            std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if send_err is .Some(err) {
+            std.sys.Net.close_quiet(move conn)
+            fail err
+        }
+    }
+    conn
+}
+
+/// Sends the terminating chunk (best-effort) and closes the underlying socket.
+pub fn LiveSseWriter.close(move w: LiveSseWriter) needs { std.sys.Net } {
+    let LiveSseWriter { conn, finished } = move w
+    defer std.sys.Net.close_quiet(move conn)
+    if !finished {
+        let _ok = try {
+            std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Streams live chunks incrementally over `conn` by pulling `next_chunk(seq)` until `.None`
+/// or client disconnect (write error cancels immediately without buffering the full response).
+pub fn serve_live_stream(
+    move conn: std.os.Fd,
+    status: u16,
+    headers: [plasma.Header],
+    next_chunk: u64 -> Option<plasma.StreamChunk>,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move conn)
+    let resp = plasma.Response { status, headers: headers.to_vec(), is_stream: true }
+    let head = encode_response_head(resp)
+    let head_ok = try {
+        std.sys.Net.send(conn, head.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !head_ok { return }
+    let seq: u64 = 0
+    while true {
+        let .Some(chunk) = next_chunk(seq) else { break }
+        seq += 1
+        let data = match chunk {
+            .Text(t) => std.bytes.of_str(t),
+            .Bytes(b) => b,
+        }
+        if data.is_empty() { continue }
+        let frame = encode_chunk_frame(data)
+        let ok = try {
+            std.sys.Net.send(conn, frame.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return }
+    }
+    let _end_ok = try {
+        std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Streams live Server-Sent Events incrementally over `conn`, pulling `next_event(seq)` until `.None`
+/// or client disconnect.
+pub fn serve_live_sse(
+    move conn: std.os.Fd,
+    status: u16,
+    extra_headers: [plasma.Header],
+    next_event: u64 -> Option<plasma.SseEvent>,
+) needs { std.sys.Net } {
+    let headers: Vec<plasma.Header> = [
+        plasma.Header { name: "content-type", value: "text/event-stream; charset=utf-8" },
+        plasma.Header { name: "cache-control", value: "no-cache" },
+        plasma.Header { name: "x-accel-buffering", value: "no" },
+    ]
+    for h in extra_headers {
+        headers.push(h.clone())
+    }
+    serve_live_stream(move conn, status, headers) { seq =>
+        next_event(seq).map { move ev => .Text(ev.encode()) }
+    }
+}
+
+/// Encodes only the HTTP/1.1 status line and headers (for incremental chunked/SSE streaming).
+priv fn encode_response_head(resp: plasma.Response) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(sanitize_header(plasma.status_reason(resp.status)))
+    out.push_str("\r\n")
+
+    let has_transfer_encoding = false
+    let has_connection = false
+    for h in resp.headers {
+        let safe_name = sanitize_header(h.name)
+        let safe_val = sanitize_header(h.value)
+        if safe_name.is_empty() { continue }
+        let low = std.text.lower(safe_name)
+        if low == "content-length" { continue }
+        if low == "transfer-encoding" { has_transfer_encoding = true }
+        if low == "connection" { has_connection = true }
+        out.push_str(safe_name)
+        out.push_str(": ")
+        out.push_str(safe_val)
+        out.push_str("\r\n")
+    }
+    if !has_transfer_encoding {
+        out.push_str("transfer-encoding: chunked\r\n")
+    }
+    if !has_connection {
+        out.push_str("connection: close\r\n")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+priv fn sanitize_header(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '\r' && b != '\n' {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_hex_minimal(mut out: std.bytes.Bytes, value: u64) {
+    if value == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let n = value
+    while n > 0 {
+        let d = (n & 15u64).to_u8()
+        let ch = if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) }
+        digits.push(ch)
+        n = n >> 4
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits[i])
+    }
+}
+
+/// Encodes a single HTTP/1.1 chunked-transfer frame (`<hex>\r\n<data>\r\n`).
+pub fn encode_chunk_frame(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len() + 16)
+    push_hex_minimal(mut out, data.len())
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+    out
+}

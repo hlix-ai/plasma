@@ -30,7 +30,7 @@
 
 # Plasma
 
-A FastAPI-inspired, **Blood-native** web framework for Blood 0.0.24+ — zero external dependencies, zero hidden global state, compile-time ownership, typed effects, automatic OpenAPI 3.1, and edge/Wasm compatibility.
+A FastAPI-inspired, **Blood-native** web framework for Blood 0.0.24+ — no third-party dependencies, zero hidden global state, compile-time ownership, typed effects, automatic OpenAPI 3.1, and edge/Wasm compatibility.
 
 ## Why Plasma drops `Depends()`
 
@@ -105,21 +105,21 @@ provide { Greeter.Friendly, AppHandler } {
 | DI & Context | Native `needs` / `provide`, `Clock`, `RequestIdGen`, `TraceSink`, `Auth`, `SessionStore`, `WsHandler` (`BearerAuth`, `ApiKeyAuth`), `RequestScope` (`CurrentUser`, `CurrentSession`, `CurrentRequest`) |
 | Middleware | `ErrorHandler`, `Cors`, `RequestId`, `Tracing`, `BearerAuth`, `ApiKeyAuth`, `Session` (`Save`/`Rotate`/`Destroy`), `Csrf`, `HmacAuth` (constant-time SHA-256), `BodyLimit`, `TrustedProxy`, `SecurityHeaders`, `RateLimit`, `ETag` (`304`), `Compress` (`gzip`), `StaticFiles` |
 | Streaming & WS | Server-Sent Events (`SseEvent`, `SseStream`, `LiveSseWriter`, `parse_sse_events`, `Last-Event-ID`), chunked / binary / NDJSON (`ChunkStream`), and RFC 6455 WebSockets (`ws_handshake_response`, `ws_negotiate_protocol`, `ws_decode_frame`, `WsHandler`) |
-| Transports | In-memory `TestClient`, native async HTTP/1.1 + WS TCP server (`plasma.serve` with chunked requests, `Expect: 100-continue`, `listen_any`, read timeouts, signal drain), Cloudflare Workers / Wasm `cdylib` (`plasma.workers` with binary envelopes, JSPI `HostKv` get/put/delete, `HostFetch`, `scheduled` cron, and `PlasmaWebSocketDO`) |
+| Transports | In-memory `TestClient`, native HTTP/1.1 + WS TCP server (`plasma.serve`, built on Blood's official `http` package, with chunked streams, `Expect: 100-continue`, `listen_any`, read timeouts, signal drain), Cloudflare Workers / Wasm `cdylib` (`plasma.workers` with binary envelopes, JSPI `HostKv` get/put/delete, `HostFetch`, `scheduled` cron, and `PlasmaWebSocketDO`) |
 
 ## Workspace Packages
 
 | Path | Package | Caps | Purpose |
 | --- | --- | --- | --- |
 | `packages/core` | `plasma` | `[]` | Pure core framework: HTTP (binary-safe), extensions, router (`match_request`/`route_group`), extractors, `Multipart`, 422 validation, OpenAPI 3.1, services, middleware (`ETag`, `Compress`, `RateLimit`, `SecurityHeaders`, auth/session), SSE, RFC 6455 WebSockets, `TestClient` |
-| `packages/serve` | `plasma.serve` | `[.Net, .Clock, .Scheduler, .Process]` | Native HTTP/1.1 parser/encoder (chunked requests & responses, binary bodies, keep-alive), slowloris read timeouts, signal-driven graceful drain (`serve_on_signals`), and TCP WebSocket upgrade (`serve_n_ws`/`serve_async_ws`) |
+| `packages/serve` | `plasma.serve` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | Serves a Plasma handler on Blood's official `http` package: up to `max_concurrency` connections at once, chunked streams, read timeouts, signal-driven graceful drain (`serve_on_signals`), WebSocket sessions (`serve_on_signals_ws`/`serve_async_ws`), and live SSE |
 | `packages/static` | `plasma.static` | `[.Fs]` | Safe static file serving middleware with path-traversal jail, MIME detection, ETag/304, HTTP Range/206/416, and `MemFs` offline tests |
 | `packages/workers` | `plasma.workers` | `[]` | Edge JSON/Base64 bridge, JSPI `HostKv`, Hibernating WebSocket Durable Object bridge (`runtime.mjs`), and Node E2E tests |
 | `packages/workers/wasm` | `plasma.workers.wasm` | FFI (`plasma_*`) | Standalone `wasm32-unknown-unknown` `cdylib` edge API (~155 KiB gzipped) |
 | `examples/hello-api` | `hello_api` | `[.Stdio]` | Minimal `needs`/`provide` service, path/query/JSON extractors, OpenAPI 3.1 |
 | `examples/crud-todo-openapi` | `crud_todo_openapi` | `[.Stdio]` | Full CRUD Todo API with `TodoStore`, middleware stack, `CurrentUser`, 422, OpenAPI 3.1 |
 | `examples/sse-streaming` | `sse_streaming` | `[.Stdio]` | SSE streaming with `Last-Event-ID` resume and chunked NDJSON |
-| `examples/http1-server` | `http1_server` | `[.Net, .Clock, .Scheduler, .Process, .Env, .Stdio]` | Native HTTP/1.1 + WebSocket TCP server used by the Node `llhttp` and RFC 6455 wire oracles |
+| `examples/http1-server` | `http1_server` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | Native HTTP/1.1 + WebSocket TCP server used by the Node `llhttp` and RFC 6455 wire oracles |
 
 ## Verification
 

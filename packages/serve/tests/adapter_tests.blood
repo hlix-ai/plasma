@@ -1,0 +1,221 @@
+/// Socket-free tests that run real Plasma handlers through the official HTTP/1.1 pipeline.
+namespace plasma.serve
+
+priv layer RoutesHandler: plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        match req.path_only() {
+            "/query" => plasma.Response.text(200, req.raw_query()),
+            "/header" => plasma.Response.text(200, req.header("x-test") ?? "missing"),
+            "/multi" => plasma.Response.text(200, "${req.headers_all("x-many").len()}"),
+            "/method" => plasma.Response.text(200, req.method.as_str()),
+            "/bytes" => plasma.Response.bytes(200, "application/octet-stream", req.raw_bytes()),
+            "/cookies" => plasma.Response.text(200, "ok")
+                .with_cookie(plasma.Cookie.new("a", "1"))
+                .with_cookie(plasma.Cookie.new("b", "2")),
+            "/framing" => plasma.Response.text(200, "ok")
+                .with_header("content-length", "999")
+                .with_header("transfer-encoding", "chunked")
+                .with_header("connection", "keep-alive")
+                .with_header("x-kept", "yes"),
+            "/close" => plasma.Response.text(200, "ok").with_header("connection", "close"),
+            "/empty" => plasma.Response.no_content(),
+            "/not-modified" => plasma.Response.empty(304),
+            "/sse" => {
+                let s = plasma.SseStream.new()
+                s.emit_with_id("1", "tick", "alpha")
+                s.emit_with_id("2", "tick", "beta")
+                s.finish()
+            },
+            "/mixed-stream" => {
+                let s = plasma.ChunkStream.new("application/octet-stream")
+                s.write("A")
+                s.write_bytes([0x00u8, 0xFFu8])
+                s.write("")
+                s.write("B")
+                s.finish()
+            },
+            "/empty-stream" => plasma.ChunkStream.new("text/plain").finish(),
+            _ => plasma.Response.not_found("route not found"),
+        }
+    }
+}
+
+priv fn exchange_call(
+    sessions: std.sync.Channel<WsSession>,
+    open: std.sync.Atomic<u64>,
+    req: http.TestReq,
+    config: http.Config,
+) -> http.TestRes needs { plasma.Handler, std.sys.Net } {
+    provide { NoWebSockets, PlasmaExchange(false, sessions, open, 0) } {
+        http.call_exchange(req, config)
+    }
+}
+
+/// Sends one request through the server's exchange without a socket.
+priv fn call(req: http.TestReq, config: http.Config = http.Config {}) -> http.TestRes
+    needs { plasma.Handler, std.sys.Net } {
+    let sessions: std.sync.Channel<WsSession> = std.sync.Channel.new(1)
+    defer sessions.close_drain({ move s => refuse_session(move s) })
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    exchange_call(sessions, open, req, config)
+}
+
+priv fn text_of(r: http.TestRes) -> str { std.text.from_utf8_lossy(r.body) }
+
+priv fn values_of(r: http.TestRes, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, v) in r.headers {
+        if n.eq_ignore_ascii_case(name) { out.push(v.clone()) }
+    }
+    out
+}
+
+test "request path, query, headers, method and body reach the Plasma handler" {
+    provide { std.sys.Net.Live, RoutesHandler } {
+        assert text_of(call(http.TestReq.get("/query?a=1&b=two%20words"))) == "a=1&b=two%20words"
+        assert text_of(call(http.TestReq.get("/query"))) == ""
+        assert text_of(call(http.TestReq.get("/header").header("X-Test", " hello "))) == "hello"
+        assert text_of(call(http.TestReq.get("/header"))) == "missing"
+        assert text_of(call(http.TestReq.get("/multi").header("X-Many", "1").header("x-many", "2"))) == "2"
+        assert text_of(call(http.TestReq.patch("/method"))) == "PATCH"
+        assert text_of(call(http.TestReq.delete("/method"))) == "DELETE"
+        assert text_of(call(http.TestReq.post("/bytes").body_text("caf\u{e9}"))) == "caf\u{e9}"
+        let bin: Vec<u8> = [0x00u8, 0xFFu8, 0xFEu8, 0x80u8]
+        assert call(http.TestReq.post("/bytes").body_bytes(bin)).body == bin
+    }
+}
+
+test "response headers keep repeats and drop handler framing headers" {
+    provide { std.sys.Net.Live, RoutesHandler } {
+        assert values_of(call(http.TestReq.get("/cookies")), "set-cookie").len() == 2
+
+        let framing = call(http.TestReq.get("/framing"))
+        assert values_of(framing, "content-length") == ["2"]
+        assert values_of(framing, "transfer-encoding") == []
+        assert values_of(framing, "x-kept") == ["yes"]
+        assert !framing.closed
+
+        assert call(http.TestReq.get("/close")).closed
+    }
+}
+
+test "empty statuses, unknown routes and unsupported methods" {
+    provide { std.sys.Net.Live, RoutesHandler } {
+        for (path, status) in [("/empty", 204u16), ("/not-modified", 304u16)] {
+            let r = call(http.TestReq.get(path))
+            assert r.status == status
+            assert r.body.is_empty()
+            assert r.error == .None
+        }
+        assert call(http.TestReq.get("/nope")).status == 404
+        assert call(http.TestReq.new(.Trace, "/method")).status == 501
+    }
+}
+
+test "streams are sent chunked, in order, and HEAD gets no body" {
+    provide { std.sys.Net.Live, RoutesHandler } {
+        let sse = call(http.TestReq.get("/sse"))
+        assert values_of(sse, "transfer-encoding") == ["chunked"]
+        assert values_of(sse, "content-type") == ["text/event-stream; charset=utf-8"]
+        let events = plasma.parse_sse_events(text_of(sse))
+        assert events.len() == 2
+        assert events[0].data == "alpha"
+        assert events[1].id == "2"
+
+        assert call(http.TestReq.get("/mixed-stream")).body == ['A', 0x00u8, 0xFFu8, 'B']
+
+        let empty = call(http.TestReq.get("/empty-stream"))
+        assert empty.status == 200
+        assert empty.body.is_empty()
+        assert empty.error == .None
+
+        assert call(http.TestReq.head("/sse")).body.is_empty()
+    }
+}
+
+test "stream_chunks reads every kind of Plasma stream" {
+    let base = plasma.Response { status: 200, headers: [], is_stream: true }
+    assert stream_chunks(plasma.Response { chunks: ["a", "", "b"], ..base.clone() }) == [['a'], ['b']]
+    assert stream_chunks(plasma.Response { chunks_bytes: [[1u8], [2u8, 3u8]], ..base.clone() }) == [[1u8], [2u8, 3u8]]
+    assert stream_chunks(plasma.Response { body: "hi", ..base.clone() }) == [['h', 'i']]
+    assert stream_chunks(base).is_empty()
+}
+
+test "a body over the limit gets 413 before the handler runs" {
+    provide { std.sys.Net.Live, RoutesHandler } {
+        let small = http.Config { max_body: 4 }
+        assert call(http.TestReq.post("/bytes").body_text("hello"), small).status == 413
+        assert call(http.TestReq.post("/bytes").body_text("hell"), small).status == 200
+        let early = call(http.TestReq.post("/bytes").body_text("hello").expect_continue(), small)
+        assert early.status == 413
+        assert !early.saw_continue
+        assert call(http.TestReq.post("/bytes").body_text("hell").expect_continue(), small).saw_continue
+    }
+}
+
+priv layer InjectHandler(value: str): plasma.Handler {
+    fn handle(req: plasma.Request) -> plasma.Response {
+        if req.path_only() == "/stream" {
+            let s = plasma.ChunkStream.new("text/plain")
+            s.write("ok")
+            return s.finish().with_header("x-custom", value)
+        }
+        plasma.Response.ok("ok").with_header("x-custom", value)
+    }
+}
+
+test "property: a handler header value cannot split the response" {
+    verify.property(.{ seed: 404, trials: 100 }) { mut t =>
+        let n = t.pick(20) + 1
+        let injected = std.bytes.Bytes.with_capacity(n)
+        let alpha = "val\r\nX-Evil:1"
+        for _ in 0..n { injected.push_byte(alpha.byte(t.pick(alpha.len()))) }
+        let value = std.bytes.Bytes.into_str_lossy(move injected)
+        provide { std.sys.Net.Live, InjectHandler(value) } {
+            let safe = true
+            for path in ["/", "/stream"] {
+                let r = call(http.TestReq.get(path))
+                safe = safe && r.error == .None && text_of(r) == "ok" && values_of(r, "x-evil").is_empty()
+            }
+            safe
+        }
+    }
+}
+
+test "property: any list of chunks arrives complete and in order" {
+    verify.property(.{ seed: 505, trials: 100 }) { mut t =>
+        let want: str = ""
+        let chunks: Vec<str> = []
+        for _ in 0..t.pick(6) {
+            let chunk = "x".repeat(t.pick(20))
+            want.push(chunk)
+            chunks.push(chunk)
+        }
+        provide { std.sys.Net.Live, ChunksHandler(chunks) } {
+            let r = call(http.TestReq.get("/"))
+            r.error == .None && text_of(r) == want
+        }
+    }
+}
+
+priv layer ChunksHandler(chunks: Vec<str>): plasma.Handler {
+    fn handle(_req: plasma.Request) -> plasma.Response {
+        let s = plasma.ChunkStream.new("text/plain")
+        for c in chunks { s.write(c) }
+        s.finish()
+    }
+}
+
+test "property: arbitrary header and body bytes never trap the request conversion" {
+    provide { std.sys.Net.Live, RoutesHandler } {
+        verify.property(.{ seed: 606, trials: 200 }) { mut t =>
+            let value = std.bytes.Bytes.new()
+            for _ in 0..t.pick(80) { value.push_byte(t.pick(256).to_u8()) }
+            let raw = value.view_of()
+            let text = std.text.from_utf8_lossy(raw)
+            let head = call(http.TestReq.post("/header").header("x-test", text))
+            let body = call(http.TestReq.post("/bytes").body_bytes(raw))
+            (head.status == 200 || head.status == 400) && body.status == 200 && body.body == raw.to_vec()
+        }
+    }
+}

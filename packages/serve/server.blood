@@ -1,6 +1,16 @@
-/// Native TCP server adapter serving a `plasma.Handler` over `std.sys.Net`,
-/// supporting HTTP/1.1 persistent keep-alive connections and async bounded worker-pool concurrency.
+/// Serves a `plasma.Handler` over TCP with several copies of the official `http` server, so one
+/// slow handler does not stop the others.
 namespace plasma.serve
+
+/// How often each server checks the `stop` flag.
+priv const STOP_CHECK_MS: u64 = 50u64
+
+/// How often shutdown checks whether the WebSocket sessions have ended.
+priv const DRAIN_CHECK_MS: u32 = 20u32
+
+/// Header limits. The `http` defaults (8 KiB, 32 headers) are too small behind some proxies.
+priv const MAX_HEAD_BYTES: u64 = 65_536u64
+priv const MAX_HEADER_COUNT: u64 = 100u64
 
 /// Bridges `std.sys.Clock.now()` (nanoseconds) into `plasma.Clock` (milliseconds).
 pub layer SystemClock: plasma.Clock needs { std.sys.Clock } {
@@ -9,7 +19,7 @@ pub layer SystemClock: plasma.Clock needs { std.sys.Clock } {
     }
 }
 
-/// Configuration for the native HTTP/1.1 server.
+/// Configuration for the native HTTP/1.1 server. A timeout of `0` is disabled.
 @derive(Copy, Eq, Show)
 pub struct ServerConfig {
     pub port: u16 = 8080,
@@ -17,10 +27,14 @@ pub struct ServerConfig {
     pub max_request_bytes: u64 = 1_048_576,
     pub read_chunk_bytes: u64 = 8_192,
     pub max_requests_per_conn: u64 = 1_000,
+    /// Longest gap between two reads of one request.
     pub read_timeout_ms: u64 = 10_000,
+    /// Longest idle wait for the next request, and longest total time to receive one.
     pub keep_alive_idle_ms: u64 = 15_000,
     pub ws_idle_timeout_ms: u32 = 60_000,
     pub drain_timeout_ms: u32 = 5_000,
+    /// Connections served at once, and WebSocket sessions open at once. More connections wait in the
+    /// listen queue, and more WebSocket sessions close with `1013`.
     pub max_concurrency: u32 = 64,
 }
 
@@ -45,622 +59,184 @@ pub fn listen_addr(addr: std.sys.SocketAddr, opts: std.sys.ListenOptions) -> std
     std.sys.Net.listen(addr, opts)?
 }
 
-/// Writes `resp` over `conn`. For streaming responses (`is_stream`), flushes headers first,
-/// then sends each text or binary chunk frame incrementally, then writes the terminating `0\r\n\r\n`.
-pub fn send_response_streaming(conn: std.os.Fd, resp: plasma.Response, keep_alive: bool)
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    if !resp.is_stream || resp.status == 101u16 || resp.status == 204u16 || resp.status == 304u16 {
-        let wire = encode_response_with_keep_alive(resp, keep_alive)
-        std.sys.Net.send(conn, wire.view_of())?
-        return
+priv layer StopTicker(stop: std.sync.Atomic<bool>): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if stop.load(.Acquire) { .Stop } else { .Continue }
     }
-    let head = encode_response_head(resp, keep_alive)
-    std.sys.Net.send(conn, head.view_of())?
-    if !resp.stream_chunks.is_empty() {
-        for item in resp.stream_chunks {
-            match item {
-                .Text(t) => {
-                    if t.is_empty() { continue }
-                    let frame = encode_chunk_frame(std.bytes.of_str(t))
-                    std.sys.Net.send(conn, frame.view_of())?
-                },
-                .Bytes(b) => {
-                    if b.is_empty() { continue }
-                    let frame = encode_chunk_frame(b)
-                    std.sys.Net.send(conn, frame.view_of())?
-                },
+}
+
+/// Stands in for `plasma.WsHandler` on servers without WebSockets. It is never called.
+priv layer NoWebSockets: plasma.WsHandler {
+    fn on_connect(_req: plasma.Request) -> Result<plasma.WsConnectResult, plasma.HttpError> {
+        .Err(plasma.HttpError.bad_request("websockets are not enabled"))
+    }
+    fn on_message(_req: plasma.Request, _msg: plasma.WsMessage) -> Vec<plasma.WsAction> { [] }
+    fn on_close(_req: plasma.Request, _code: u16, _reason: str) {}
+}
+
+/// Each worker needs up to three threads: one server, one WebSocket session, and that session's
+/// timed read. Two more are for the caller and the signal wait.
+priv fn worker_count(config: ServerConfig) -> u64 needs { std.tasks.Tasks } {
+    let most = std.u64.saturating_sub(std.tasks.Tasks.carrier_limit(), 2u64) / 3u64
+    std.num.max(1u64, std.num.min(config.max_concurrency.to_u64(), most))
+}
+
+priv fn serve_options(config: ServerConfig) -> http.ServeOptions {
+    let no_limit = config.read_timeout_ms == 0 || config.keep_alive_idle_ms == 0
+    let idle_ms = if no_limit { std.u64.MAX } else { std.num.max(config.read_timeout_ms, config.keep_alive_idle_ms) }
+    http.ServeOptions {
+        config: http.Config {
+            max_body: config.max_request_bytes,
+            max_head: MAX_HEAD_BYTES,
+            max_headers: MAX_HEADER_COUNT,
+            idle_ms,
+            read_progress_ms: config.read_timeout_ms,
+            max_requests: if config.keep_alive { config.max_requests_per_conn } else { 1 },
+            queue_at_cap: true,
+        },
+        // A server runs one handler at a time, so a second connection could wait behind a slow one.
+        max_conns: 1,
+        tick_ms: .Some(STOP_CHECK_MS),
+        drain_ms: config.drain_timeout_ms.to_u64(),
+    }
+}
+
+/// Runs one server on `listener` until `stop` is true and its open requests end.
+priv fn run_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    websockets: bool,
+    sessions: std.sync.Channel<WsSession>,
+    open: std.sync.Atomic<u64>,
+    max_sessions: u64,
+    config: ServerConfig,
+) needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    provide {
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        PlasmaExchange(websockets, sessions, open, max_sessions),
+        StopTicker(stop),
+    } {
+        try {
+            http.serve_exchange_on(listener, serve_options(config))?
+        } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            // Cannot happen, because no routes are registered.
+            _ => fail std.sys.IoError { kind: .Invalid, path: "routes" },
+        }
+    }
+}
+
+/// Runs `max_concurrency` servers on `listener` until `stop` is true, then drains them.
+/// Fails with the first server error, after it stops the other servers.
+priv fn run_servers(listener: std.os.Fd, stop: std.sync.Atomic<bool>, websockets: bool, config: ServerConfig)
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let workers = worker_count(config)
+    let sessions: std.sync.Channel<WsSession> = std.sync.Channel.new(workers)
+    defer sessions.close_drain({ move s => refuse_session(move s) })
+    let open: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let failed: std.sync.Mutex<Option<std.sys.IoError>> = std.sync.Mutex.new(.None)
+    scope {
+        let ws_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if websockets {
+            for _ in 0..workers {
+                ws_tasks.push(fork { run_sessions(sessions, open, stop, config) })
             }
         }
-    } else if !resp.chunks_bytes.is_empty() {
-        for bchunk in resp.chunks_bytes {
-            if bchunk.is_empty() { continue }
-            let frame = encode_chunk_frame(bchunk)
-            std.sys.Net.send(conn, frame.view_of())?
+        let servers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..workers {
+            servers.push(fork {
+                try {
+                    run_server(listener, stop, websockets, sessions, open, workers, config)?
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        failed.with { mut f => if f.is_none() { f = .Some(std.sys.IoError { kind, path }) } }
+                        stop.store(true, .Release)
+                    },
+                }
+            })
         }
-    } else if !resp.chunks.is_empty() {
-        for chunk in resp.chunks {
-            if chunk.is_empty() { continue }
-            let frame = encode_chunk_frame(std.bytes.of_str(chunk))
-            std.sys.Net.send(conn, frame.view_of())?
+        servers.drain_with { move t => t.join_ok() }
+        std.sync.Channel.close(sessions)
+        let waited_ms: u32 = 0
+        while open.load(.Acquire) > 0 && waited_ms < config.drain_timeout_ms {
+            try { std.tasks.sleep(std.time.millis(DRAIN_CHECK_MS.to_i64()))? } catch { std.tasks.Cancelled => break }
+            waited_ms += DRAIN_CHECK_MS
         }
-    } else if !resp.body.is_empty() {
-        let frame = encode_chunk_frame(std.bytes.of_str(resp.body))
-        std.sys.Net.send(conn, frame.view_of())?
+        // Stops a session that is still stuck on a client. `scope` waits for the tasks to end.
+        ws_tasks.drain_with { move t => t.cancel() }
     }
-    std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
+    if failed.into_inner() is .Some(err) { fail err }
 }
 
-/// Incremental server-push SSE writer streaming live events directly over an open TCP socket.
-/// Linear so the underlying `std.os.Fd` is always closed cleanly via `finish` or `close`.
-pub linear struct LiveSseWriter {
-    priv conn: std.os.Fd,
-    priv finished: bool,
-}
-
-/// Begins a live chunked `text/event-stream` response on `conn`.
-pub fn LiveSseWriter.begin(move conn: std.os.Fd, status: u16, extra_headers: [plasma.Header]) -> LiveSseWriter
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    let headers: Vec<plasma.Header> = [
-        plasma.Header { name: "content-type", value: "text/event-stream; charset=utf-8" },
-        plasma.Header { name: "cache-control", value: "no-cache" },
-        plasma.Header { name: "x-accel-buffering", value: "no" },
-    ]
-    for h in extra_headers {
-        headers.push(h.clone())
-    }
-    let resp = plasma.Response { status, headers: move headers, is_stream: true }
-    let head = encode_response_head(resp, false)
-    let send_err: Option<std.sys.IoError> = try {
-        std.sys.Net.send(conn, head.view_of())?
-        .None
-    } catch {
-        err => .Some(err),
-    }
-    if send_err is .Some(err) {
-        std.sys.Net.close_quiet(move conn)
-        fail err
-    }
-    LiveSseWriter { conn: move conn, finished: false }
-}
-
-/// Writes an encoded `SseEvent` frame immediately over `w`.
-pub fn LiveSseWriter.send_event(w: LiveSseWriter, ev: plasma.SseEvent)
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    w.send_chunk(std.bytes.of_str(ev.encode()))?
-}
-
-/// Writes an SSE keep-alive comment line immediately over `w`.
-pub fn LiveSseWriter.send_comment(w: LiveSseWriter, text: str)
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    w.send_event(plasma.sse_comment(text))?
-}
-
-/// Writes raw bytes as a single HTTP/1.1 chunked frame over `w`.
-pub fn LiveSseWriter.send_chunk(w: LiveSseWriter, data: [u8])
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    if w.finished || data.is_empty() { return }
-    let frame = encode_chunk_frame(data)
-    std.sys.Net.send(w.conn, frame.view_of())?
-}
-
-/// Sends the terminating zero-length chunk and returns the underlying socket.
-pub fn LiveSseWriter.finish(move w: LiveSseWriter) -> std.os.Fd
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    let LiveSseWriter { conn, finished } = move w
-    if !finished {
-        let send_err: Option<std.sys.IoError> = try {
-            std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
-            .None
-        } catch {
-            err => .Some(err),
-        }
-        if send_err is .Some(err) {
-            std.sys.Net.close_quiet(move conn)
-            fail err
-        }
-    }
-    conn
-}
-
-/// Sends the terminating chunk (best-effort) and closes the underlying socket.
-pub fn LiveSseWriter.close(move w: LiveSseWriter) needs { std.sys.Net } {
-    let LiveSseWriter { conn, finished } = move w
-    defer std.sys.Net.close_quiet(move conn)
-    if !finished {
-        let _ok = try {
-            std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-    }
-}
-
-/// Streams live chunks incrementally over `conn` by pulling `next_chunk(seq)` until `.None`
-/// or client disconnect (write error cancels immediately without buffering the full response).
-pub fn serve_live_stream(
-    move conn: std.os.Fd,
-    status: u16,
-    headers: [plasma.Header],
-    next_chunk: u64 -> Option<plasma.StreamChunk>,
-) needs { std.sys.Net } {
-    defer std.sys.Net.close_quiet(move conn)
-    let resp = plasma.Response { status, headers: headers.to_vec(), is_stream: true }
-    let head = encode_response_head(resp, false)
-    let head_ok = try {
-        std.sys.Net.send(conn, head.view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !head_ok { return }
-    let seq: u64 = 0
-    while true {
-        let .Some(chunk) = next_chunk(seq) else { break }
-        seq += 1
-        let data = match chunk {
-            .Text(t) => std.bytes.of_str(t),
-            .Bytes(b) => b,
-        }
-        if data.is_empty() { continue }
-        let frame = encode_chunk_frame(data)
-        let ok = try {
-            std.sys.Net.send(conn, frame.view_of())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !ok { return }
-    }
-    let _end_ok = try {
-        std.sys.Net.send(conn, std.bytes.of_str("0\r\n\r\n"))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-/// Streams live Server-Sent Events incrementally over `conn`, pulling `next_event(seq)` until `.None`
-/// or client disconnect.
-pub fn serve_live_sse(
-    move conn: std.os.Fd,
-    status: u16,
-    extra_headers: [plasma.Header],
-    next_event: u64 -> Option<plasma.SseEvent>,
-) needs { std.sys.Net } {
-    let headers: Vec<plasma.Header> = [
-        plasma.Header { name: "content-type", value: "text/event-stream; charset=utf-8" },
-        plasma.Header { name: "cache-control", value: "no-cache" },
-        plasma.Header { name: "x-accel-buffering", value: "no" },
-    ]
-    for h in extra_headers {
-        headers.push(h.clone())
-    }
-    serve_live_stream(move conn, status, headers) { seq =>
-        next_event(seq).map { move ev => .Text(ev.encode()) }
-    }
-}
-
-/// Advances the read cursor `head` by `consumed`, clearing or amortizing compaction of `buf`.
-priv fn advance_buffer(mut buf: std.bytes.Bytes, head: u64, consumed: u64) -> u64 {
-    let next_head = head + consumed
-    if next_head >= buf.len() {
-        buf.clear()
-        return 0u64
-    }
-    let rem = buf.len() - next_head
-    if next_head >= 4096u64 && next_head >= rem {
-        buf.copy_within(0, next_head, rem)
-        buf.truncate(rem)
-        return 0u64
-    }
-    next_head
-}
-
-/// Reads one HTTP/1.1 request from `conn`, dispatches to `plasma.Handler`, writes the response,
-/// and closes `conn` (single-request compatibility entry point).
-pub fn handle_connection(move conn: std.os.Fd, max_request_bytes: u64, read_chunk_bytes: u64)
-    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
-    handle_connection_with_config(
-        move conn,
-        ServerConfig { max_request_bytes, read_chunk_bytes, keep_alive: false },
-    )?
-}
-
-/// Serves one or more HTTP/1.1 requests over `conn` with persistent keep-alive support,
-/// reusing the read buffer across requests on the same socket.
-pub fn handle_connection_with_config(move conn: std.os.Fd, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
-    defer std.sys.Net.close_quiet(move conn)
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let head: u64 = 0
-    let served: u64 = 0
-    while true {
-        let close_after = false
-        let sent_continue = false
-        let resp_opt: Option<plasma.Response> = loop () {
-            let unread = buf.len() - head
-            let view = buf.view_range(head, buf.len())
-            let parsed = parse_request(view, config.max_request_bytes)
-            match parsed {
-                .Complete { req, consumed } => {
-                    let wants_ka = request_wants_keep_alive(view, req)
-                    head = advance_buffer(mut buf, head, consumed)
-                    served += 1
-                    let can_ka = config.keep_alive && wants_ka && served < config.max_requests_per_conn
-                    let resp = plasma.Handler.handle(req)
-                    if !can_ka || response_requests_close(resp) {
-                        close_after = true
-                    }
-                    break .Some(resp)
-                },
-                .Invalid { status, message } => {
-                    close_after = true
-                    break .Some(plasma.HttpError.custom(status, "bad_request", message).to_response())
-                },
-                .Incomplete => {
-                    if unread > config.max_request_bytes + 65_536u64 {
-                        close_after = true
-                        break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
-                    }
-                    if !sent_continue {
-                        if request_expects_continue(view) is .Some(decl_len) {
-                            if decl_len > config.max_request_bytes {
-                                close_after = true
-                                break .Some(plasma.HttpError.payload_too_large("request body exceeds max_request_bytes").to_response())
-                            }
-                            std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
-                            sent_continue = true
-                        }
-                    }
-                    let got = std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
-                    if got == 0u64 {
-                        if buf.len() == head {
-                            close_after = true
-                            break .None
-                        }
-                        close_after = true
-                        break .Some(plasma.HttpError.bad_request("incomplete HTTP request").to_response())
-                    }
-                },
-            }
-        }
-        let .Some(resp) = resp_opt else { break }
-        send_response_streaming(conn, resp, !close_after)?
-        if close_after { break }
-    }
-}
-
-/// Async version of `handle_connection_with_config` that applies `config.keep_alive_idle_ms`
-/// when waiting for subsequent requests on a persistent keep-alive socket.
-pub fn handle_connection_async(move conn: std.os.Fd, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
-    defer std.sys.Net.close_quiet(move conn)
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let head: u64 = 0
-    let served: u64 = 0
-    while true {
-        let close_after = false
-        let sent_continue = false
-        let req_start_ns: Option<u64> = .None
-        let resp_opt: Option<plasma.Response> = loop () {
-            let unread = buf.len() - head
-            let view = buf.view_range(head, buf.len())
-            let parsed = parse_request(view, config.max_request_bytes)
-            match parsed {
-                .Complete { req, consumed } => {
-                    let wants_ka = request_wants_keep_alive(view, req)
-                    head = advance_buffer(mut buf, head, consumed)
-                    served += 1
-                    let can_ka = config.keep_alive && wants_ka && served < config.max_requests_per_conn
-                    let resp = plasma.Handler.handle(req)
-                    if !can_ka || response_requests_close(resp) {
-                        close_after = true
-                    }
-                    break .Some(resp)
-                },
-                .Invalid { status, message } => {
-                    close_after = true
-                    break .Some(plasma.HttpError.custom(status, "bad_request", message).to_response())
-                },
-                .Incomplete => {
-                    if unread > config.max_request_bytes + 65_536u64 {
-                        close_after = true
-                        break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
-                    }
-                    if !sent_continue {
-                        if request_expects_continue(view) is .Some(decl_len) {
-                            if decl_len > config.max_request_bytes {
-                                close_after = true
-                                break .Some(plasma.HttpError.payload_too_large("request body exceeds max_request_bytes").to_response())
-                            }
-                            std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
-                            sent_continue = true
-                        }
-                    }
-                    let timed_out = false
-                    let got = if served > 0 && unread == 0 && config.keep_alive_idle_ms > 0 {
-                        let chunk = try {
-                            with_timeout(std.time.millis(config.keep_alive_idle_ms.to_i64())) {
-                                let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
-                                let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
-                                tmp
-                            }
-                        } catch {
-                            std.tasks.Timeout => std.bytes.Bytes.with_capacity(0),
-                            _ => ?,
-                        }
-                        let n = chunk.len()
-                        if n > 0 {
-                            req_start_ns = .Some(std.perf.now_ns())
-                            buf.push_bytes(chunk.view_of())
-                        }
-                        n
-                    } else if config.read_timeout_ms > 0 {
-                        let start_ns = match req_start_ns {
-                            .Some(t) => t,
-                            .None => {
-                                let now = std.perf.now_ns()
-                                req_start_ns = .Some(now)
-                                now
-                            },
-                        }
-                        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
-                        if elapsed_ms >= config.read_timeout_ms {
-                            timed_out = true
-                            0u64
-                        } else {
-                            let rem_ms = config.read_timeout_ms - elapsed_ms
-                            let chunk = try {
-                                with_timeout(std.time.millis(rem_ms.to_i64())) {
-                                    let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
-                                    let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
-                                    tmp
-                                }
-                            } catch {
-                                std.tasks.Timeout => {
-                                    timed_out = true
-                                    std.bytes.Bytes.with_capacity(0)
-                                },
-                                _ => ?,
-                            }
-                            let n = chunk.len()
-                            if n > 0 {
-                                buf.push_bytes(chunk.view_of())
-                            }
-                            n
-                        }
-                    } else {
-                        std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
-                    }
-                    if timed_out {
-                        close_after = true
-                        break .Some(plasma.HttpError.custom(408, "request_timeout", "request read timed out").to_response())
-                    }
-                    if got == 0u64 {
-                        if buf.len() == head {
-                            close_after = true
-                            break .None
-                        }
-                        close_after = true
-                        break .Some(plasma.HttpError.bad_request("incomplete HTTP request").to_response())
-                    }
-                },
-            }
-        }
-        let .Some(resp) = resp_opt else { break }
-        send_response_streaming(conn, resp, !close_after)?
-        if close_after { break }
-    }
-}
-
-/// Accepts and serves up to `max_requests` connections sequentially from `listener`
-/// (deterministic single-threaded helper ideal for offline `std.sim.NetEnv` tests).
-pub fn serve_n(listener: std.os.Fd, max_requests: u64, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
-    let served: u64 = 0
-    while served < max_requests {
-        let conn = std.sys.Net.accept(listener)?
-        handle_connection(move conn, config.max_request_bytes, config.read_chunk_bytes)?
-        served += 1
-    }
-}
-
-/// Accepts and serves HTTP/1.1 connections sequentially until `stop` becomes `true`.
-pub fn serve_until(listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
+/// Waits until `signals` delivers a signal or `stop` is true, then sets `stop`.
+priv fn stop_on_signal(signals: std.sys.SignalWatcher, stop: std.sync.Atomic<bool>) needs { std.sys.Signals } {
     while !stop.load(.Acquire) {
-        let conn = std.sys.Net.accept(listener)?
-        let _ok = try {
-            handle_connection_with_config(move conn, config)?
-            true
+        let got = try {
+            std.sys.Signals.wait(signals, .Some(25_000_000u64))?
         } catch {
-            std.sys.IoError { .. } => false,
+            std.sys.IoError { .. } => break,
         }
+        if got.is_some() { break }
     }
+    stop.store(true, .Release)
 }
 
-/// Accepts and serves HTTP/1.1 connections sequentially until interrupted or an accept error occurs.
-pub fn serve(listener: std.os.Fd, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net } fails { std.sys.IoError } {
-    while true {
-        let conn = std.sys.Net.accept(listener)?
-        let _ok = try {
-            handle_connection_with_config(move conn, config)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-    }
-}
-
-priv fn worker_count(config: ServerConfig) -> u64 {
-    if config.max_concurrency == 0u32 { 1u64 } else { config.max_concurrency.to_u64() }
-}
-
-/// Accepts and serves up to `max_connections` concurrent HTTP/1.1 keep-alive connections
-/// using structured async tasks (`std.tasks.Tasks`, bounded by `config.max_concurrency`).
-pub fn serve_n_async(listener: std.os.Fd, max_connections: u64, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } {
-    let workers = worker_count(config)
-    let actual_workers = if workers > max_connections { max_connections } else { workers }
-    if actual_workers == 0 { return }
-    let claimed = std.sync.Atomic.new(0u64)
-    scope {
-        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..actual_workers {
-            let t = fork {
-                while true {
-                    let slot = claimed.fetch_add(1u64, std.sync.Ordering.AcqRel)
-                    if slot >= max_connections { break }
-                    let conn = try { std.sys.Net.accept(listener)? } catch {
-                        std.sys.IoError { .. } => break,
-                    }
-                    let _ok = try {
-                        handle_connection_async(move conn, config)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                }
-            }
-            handles.push(move t)
-        }
-        std.Vec.drain_with(move handles) { move t =>
-            std.tasks.Task.join_ok(move t)
-        }
-    }
-}
-
-priv fn try_set_nonblocking(listener: std.os.Fd) needs { std.sys.Net } {
-    let _ok = try {
-        std.sys.Net.set_nonblocking(listener, true)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn sleep_poll() -> bool needs { std.tasks.Tasks } {
-    try {
-        std.tasks.sleep(std.time.millis(5i64))?
-        true
-    } catch {
-        std.tasks.Cancelled => false,
-    }
-}
-
-priv fn join_workers_bounded(move handles: Vec<std.tasks.Task<(), std.tasks.NoError>>, _drain_timeout_ms: u32)
-    needs { std.tasks.Tasks } {
-    // Each worker polls `stop` on a bounded slice (<= 200ms) and closes open WS sessions with 1001,
-    // so joining completes promptly within the configured drain window.
-    std.Vec.drain_with(move handles) { move t =>
-        std.tasks.Task.join_ok(move t)
-    }
-}
-
-/// Accepts and serves HTTP/1.1 persistent keep-alive connections concurrently across a bounded
-/// async worker pool until `stop` becomes `true`, then drains in-flight connections up to `drain_timeout_ms`.
+/// Serves HTTP/1.1 on `listener` until `stop` becomes true, then drains open requests for up to
+/// `config.drain_timeout_ms`.
 pub fn serve_until_async(listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } {
-    try_set_nonblocking(listener)
-    let workers = worker_count(config)
-    scope {
-        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..workers {
-            let t = fork {
-                while !stop.load(.Acquire) {
-                    let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch {
-                        std.sys.IoError { kind: .WouldBlock, .. } => {
-                            if !sleep_poll() { break }
-                            continue
-                        },
-                        std.sys.IoError { .. } => break,
-                    }
-                    let _ok = try {
-                        handle_connection_async(move conn, config)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                }
-            }
-            handles.push(move t)
-        }
-        join_workers_bounded(move handles, config.drain_timeout_ms)
-    }
+    needs { plasma.Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    provide { NoWebSockets } { run_servers(listener, stop, false, config)? }
 }
 
-/// Accepts and serves HTTP/1.1 connections concurrently until `signals` delivers a termination
-/// signal (e.g. `SIGINT`/`SIGTERM`), then stops accepting and drains in-flight connections up to `drain_timeout_ms`.
-pub fn serve_on_signals(listener: std.os.Fd, signals: std.sys.SignalWatcher, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
-    try_set_nonblocking(listener)
-    let stop = std.sync.Atomic.new(false)
-    let workers = worker_count(config)
-    scope {
-        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..workers {
-            let t = fork {
-                while !stop.load(.Acquire) {
-                    let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch {
-                        std.sys.IoError { kind: .WouldBlock, .. } => {
-                            if !sleep_poll() { break }
-                            continue
-                        },
-                        std.sys.IoError { .. } => break,
-                    }
-                    let _ok = try {
-                        handle_connection_async(move conn, config)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                }
-            }
-            handles.push(move t)
-        }
-        while !stop.load(.Acquire) {
-            let got = try {
-                std.sys.Signals.wait(signals, .Some(25_000_000u64))?
-            } catch {
-                std.sys.IoError { .. } => break,
-            }
-            if got.is_some() {
-                stop.store(true, .Release)
-                break
-            }
-        }
-        stop.store(true, .Release)
-        join_workers_bounded(move handles, config.drain_timeout_ms)
-    }
+/// Serves HTTP/1.1 and WebSockets on `listener` until `stop` becomes true, then closes open
+/// WebSockets with `1001` and drains open requests.
+pub fn serve_until_async_ws(listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    run_servers(listener, stop, true, config)?
 }
 
-/// Accepts and serves HTTP/1.1 persistent keep-alive connections concurrently across a bounded
-/// async worker pool (`config.max_concurrency` workers accepting in parallel on `listener`).
+/// Serves HTTP/1.1 on `listener` until the process ends.
 pub fn serve_async(listener: std.os.Fd, config: ServerConfig)
-    needs { plasma.Handler, std.sys.Net, std.tasks.Tasks } {
-    let workers = worker_count(config)
+    needs { plasma.Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
+    serve_until_async(listener, stop, config)?
+}
+
+/// Serves HTTP/1.1 and WebSockets on `listener` until the process ends.
+pub fn serve_async_ws(listener: std.os.Fd, config: ServerConfig)
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
+    serve_until_async_ws(listener, stop, config)?
+}
+
+/// Serves HTTP/1.1 on `listener` until `signals` delivers a signal, then drains open requests.
+pub fn serve_on_signals(listener: std.os.Fd, signals: std.sys.SignalWatcher, config: ServerConfig)
+    needs { plasma.Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
     scope {
-        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..workers {
-            let t = fork {
-                while true {
-                    let conn = try { std.sys.Net.accept(listener)? } catch {
-                        std.sys.IoError { .. } => break,
-                    }
-                    let _ok = try {
-                        handle_connection_async(move conn, config)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                }
-            }
-            handles.push(move t)
-        }
-        std.Vec.drain_with(move handles) { move t =>
-            std.tasks.Task.join_ok(move t)
-        }
+        let server = fork { serve_until_async(listener, stop, config)? }
+        stop_on_signal(signals, stop)
+        if server.join() is .Err(err) { fail err }
+    }
+}
+
+/// Serves HTTP/1.1 and WebSockets on `listener` until `signals` delivers a signal, then closes
+/// open WebSockets with `1001` and drains open requests.
+pub fn serve_on_signals_ws(listener: std.os.Fd, signals: std.sys.SignalWatcher, config: ServerConfig)
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { serve_until_async_ws(listener, stop, config)? }
+        stop_on_signal(signals, stop)
+        if server.join() is .Err(err) { fail err }
     }
 }

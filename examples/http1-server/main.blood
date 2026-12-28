@@ -1,6 +1,6 @@
 /// Native HTTP/1.1 server example for Plasma.
-/// Run without arguments for an offline self-test, or pass `--serve-n <count> <port>`
-/// to bind loopback TCP and serve real HTTP/1.1 requests (used by the `llhttp` wire oracle).
+/// Run without arguments for an offline self-test, or pass `--serve <port>` to serve HTTP/1.1 and
+/// WebSockets on loopback TCP until SIGINT or SIGTERM (used by the `llhttp` wire oracle).
 namespace http1_server
 
 @derive(Eq, Show, std.Json)
@@ -153,8 +153,23 @@ priv fn say(line: str) needs { std.sys.Stdio } {
     }
 }
 
-/// Runs either an offline HTTP/1.1 self-test or `--serve-n <count> <port>` on loopback TCP.
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
+/// Serves until SIGINT or SIGTERM. Port `0` picks a free port.
+priv fn serve(port: u16)
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer {
+        try { std.sys.Signals.close(move signals)? } catch { err => std.sys.Stdio.eprintln("signal close failed: $err") }
+    }
+    let listener = plasma.serve.listen_localhost(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port = std.sys.Net.local_port(listener)?
+    say("LISTENING $actual_port")
+    plasma.serve.serve_on_signals_ws(listener, signals, plasma.serve.ServerConfig { port: actual_port })?
+}
+
+/// Runs either an offline self-test or `--serve <port>` on loopback TCP.
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } {
     let args = std.os.args()
     let sec_cfg = plasma.SecurityHeadersConfig {}
     let req_id_cfg = plasma.RequestIdConfig {}
@@ -164,6 +179,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
     let gzip_cfg = plasma.CompressConfig { min_bytes: 128, level: 6 }
 
     provide {
+        std.tasks.PoolTasks,
         plasma.RequestIdGen.Counter("http"),
         ServerAppHandler,
         plasma.WsHandler.Echo,
@@ -174,61 +190,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
         plasma.Handler.SecurityHeaders(sec_cfg),
         plasma.Handler.ErrorHandler(err_cfg),
     } {
-        if args.len() >= 3 && (args[0] == "--serve-n" || args[0] == "--serve-ws-n") {
-            let is_ws = args[0] == "--serve-ws-n"
-            let count = (try std.num.parse_u64(args[1])).ok() ?? 1u64
-            let port_u64 = (try std.num.parse_u64(args[2])).ok() ?? 0u64
-            let port = port_u64.to_u16()
-            let listener = try {
-                plasma.serve.listen_localhost(port)?
+        if args.len() >= 2 && args[0] == "--serve" {
+            let port = (try std.num.parse_u64(args[1])).ok() ?? 0u64
+            return try {
+                serve(port.to_u16())?
+                0u8
             } catch {
                 err => {
-                    std.sys.Stdio.eprintln("listen failed: $err")
-                    return 1u8
+                    std.sys.Stdio.eprintln("http1-server failed: $err")
+                    1u8
                 },
             }
-            defer std.sys.Net.close_quiet(move listener)
-            let actual_port = try {
-                std.sys.Net.local_port(listener)?
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("local_port failed: $err")
-                    return 1u8
-                },
-            }
-            say("LISTENING $actual_port")
-            let cfg = plasma.serve.ServerConfig {
-                port: actual_port,
-                keep_alive: false,
-                max_requests_per_conn: 1,
-            }
-            if is_ws {
-                try {
-                    plasma.serve.serve_n_ws(listener, count, cfg)?
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("serve_n_ws failed: $err")
-                        return 1u8
-                    },
-                }
-            } else {
-                try {
-                    plasma.serve.serve_n(listener, count, cfg)?
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("serve_n failed: $err")
-                        return 1u8
-                    },
-                }
-            }
-            return 0u8
         }
 
         let health = plasma.TestClient.get("/health").send()
         say("GET /health -> ${health.status()} ${health.body()}")
         let sse = plasma.TestClient.get("/events").send()
-        let wire = plasma.serve.encode_response(sse.response)
-        say("GET /events -> ${sse.status()} (chunked wire ${wire.len()} bytes)")
+        say("GET /events -> ${sse.status()} (${sse.response.raw_bytes().len()} bytes)")
         0u8
     }
 }

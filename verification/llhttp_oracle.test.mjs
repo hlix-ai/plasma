@@ -113,7 +113,7 @@ describe("Plasma HTTP/1.1 real llhttp wire oracle", () => {
       return;
     }
 
-    const proc = spawn(bin, ["--serve-n", "12", "0"], {
+    const proc = spawn(bin, ["--serve", "0"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const exited = new Promise((resolve) => proc.once("exit", resolve));
@@ -248,6 +248,7 @@ describe("Plasma HTTP/1.1 real llhttp wire oracle", () => {
       assert.ok(contRes.includes("HTTP/1.1 200 OK\r\n"));
       assert.ok(contRes.endsWith("hello"));
 
+      proc.kill("SIGTERM");
       const code = await exited;
       assert.equal(code, 0, `expected clean exit 0, got ${code}`);
     } finally {
@@ -262,7 +263,7 @@ describe("Plasma HTTP/1.1 real llhttp wire oracle", () => {
       return;
     }
 
-    const proc = spawn(bin, ["--serve-ws-n", "1", "0"], {
+    const proc = spawn(bin, ["--serve", "0"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const exited = new Promise((resolve) => proc.once("exit", resolve));
@@ -321,10 +322,98 @@ describe("Plasma HTTP/1.1 real llhttp wire oracle", () => {
       assert.equal(frames[3].payload.readUInt16BE(0), 1000);
       assert.equal(frames[3].payload.subarray(2).toString("utf8"), "bye");
 
+      proc.kill("SIGTERM");
       const code = await exited;
       assert.equal(code, 0, `expected clean exit 0, got ${code}`);
     } finally {
       if (proc.exitCode === null) proc.kill("SIGTERM");
+    }
+  });
+
+  it("closes open WebSockets with 1001 on SIGTERM and exits cleanly", async (t) => {
+    const bin = process.env.PLASMA_HTTP1_BIN;
+    if (!bin) {
+      t.skip("PLASMA_HTTP1_BIN not set");
+      return;
+    }
+
+    const proc = spawn(bin, ["--serve", "0"], { stdio: ["ignore", "pipe", "pipe"] });
+    const exited = new Promise((resolve) => proc.once("exit", resolve));
+
+    try {
+      const port = await waitForListeningPort(proc);
+      const received = await new Promise((resolve, reject) => {
+        const socket = net.connect(port, "127.0.0.1");
+        let buf = Buffer.alloc(0);
+        let signalled = false;
+        socket.on("connect", () => {
+          socket.write(
+            "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+              "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+          );
+          socket.write(encodeClientWsFrame(0x1, "up"));
+        });
+        socket.on("data", (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          const sep = buf.indexOf("\r\n\r\n");
+          if (!signalled && sep > 0 && decodeServerWsFrames(buf.subarray(sep + 4)).length === 1) {
+            signalled = true;
+            proc.kill("SIGTERM");
+          }
+        });
+        socket.on("end", () => resolve(buf));
+        socket.on("error", reject);
+      });
+
+      const frames = decodeServerWsFrames(received.subarray(received.indexOf("\r\n\r\n") + 4));
+      assert.equal(frames.length, 2);
+      assert.equal(frames[0].payload.toString("utf8"), "up");
+      assert.equal(frames[1].opcode, 0x8);
+      assert.equal(frames[1].payload.readUInt16BE(0), 1001);
+      assert.equal(await exited, 0);
+    } finally {
+      if (proc.exitCode === null) proc.kill("SIGKILL");
+    }
+  });
+
+  it("refuses smuggled, oversized, and malformed requests on the wire", async (t) => {
+    const bin = process.env.PLASMA_HTTP1_BIN;
+    if (!bin) {
+      t.skip("PLASMA_HTTP1_BIN not set");
+      return;
+    }
+
+    const proc = spawn(bin, ["--serve", "0"], { stdio: ["ignore", "pipe", "pipe"] });
+    const exited = new Promise((resolve) => proc.once("exit", resolve));
+    const raw = (port, text) =>
+      new Promise((resolve, reject) => {
+        const socket = net.connect(port, "127.0.0.1", () => socket.write(text));
+        let buf = "";
+        socket.on("data", (chunk) => (buf += chunk.toString("latin1")));
+        socket.on("close", () => resolve(buf));
+        socket.on("error", (err) => (err.code === "ECONNRESET" ? resolve(buf) : reject(err)));
+      });
+
+    try {
+      const port = await waitForListeningPort(proc);
+      const bad = [
+        ["POST /echo-bytes HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", 400],
+        ["POST /echo-bytes HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde", 400],
+        ["GET /health HTTP/1.1\r\nHost: a\r\nX-A : b\r\n\r\n", 400],
+        ["GET /health HTTP/1.1\r\nHost: a\r\nX-A: b\r\n folded\r\n\r\n", 400],
+        ["POST /echo-bytes HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", 400],
+        ["POST /echo-bytes HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999\r\nExpect: 100-continue\r\n\r\n", 413],
+      ];
+      const replies = await Promise.all(bad.map(([text]) => raw(port, text)));
+      replies.forEach((reply, i) => {
+        assert.match(reply, new RegExp(`^HTTP/1\\.1 ${bad[i][1]} `), `case ${i}: ${reply.slice(0, 80)}`);
+        assert.equal(reply.split("HTTP/1.1 ").length, 2, `case ${i} must get one reply`);
+      });
+
+      proc.kill("SIGTERM");
+      assert.equal(await exited, 0);
+    } finally {
+      if (proc.exitCode === null) proc.kill("SIGKILL");
     }
   });
 });

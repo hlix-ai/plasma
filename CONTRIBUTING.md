@@ -43,7 +43,7 @@ Always pass an explicit path to `blood lint` so it skips external test dependenc
    - Django-style wrapping middleware (`layer Handler.<Name>: Handler needs { Handler, ... }`) populating request-scoped services via `RequestScope(req)`.
    - Axum-style typed extractors (`Path`, `Query`, `Header`, `Cookie`, `Json`, `Form`, `RawBody`) with structured 422 errors and OpenAPI 3.1.
 2. **Keep `packages/core` pure (`caps: []`).** It must never perform socket, filesystem, clock, or environment I/O directly, and must have zero runtime dependencies (`deps`).
-3. **Zero runtime external deps.** Verification dependencies like Anomaly's `pkg/verify` belong strictly under `test_deps` (`test_only: true`).
+3. **No third-party runtime deps.** Only `packages/serve` uses Blood's official `http` package. Verification dependencies like Anomaly's `pkg/verify` belong strictly under `test_deps` (`test_only: true`).
 4. **Zero global mutable state.** Keep stateful middleware layers scoped to `std.sync.Mutex<T>` inside the `layer` frame so each `provide` block is isolated and concurrency-safe.
 5. **Follow Blood 0.0.24 idioms:**
    - Use `//` and `///` comments only (no `/* */`).
@@ -59,7 +59,7 @@ Always pass an explicit path to `blood lint` so it skips external test dependenc
 | Middleware | Add wrapping `layer Handler.<Name>` modules (e.g., compression, security headers, CSRF, timeout/deadline) |
 | Extractors | Extend `FromParam` / `FromQuery` / `FromForm` or add multipart form parsing |
 | OpenAPI 3.1 | Add richer schema metadata (examples, links, webhooks, OAuth2 flows) |
-| Server (`plasma.serve`) | Keep-alive connection pooling, graceful shutdown hooks, or TLS adapter |
+| Server (`plasma.serve`) | TLS adapter |
 | Edge (`plasma.workers`) | Additional edge deployer templates (Deno, Bun, Fastly, Vercel) |
 | Formal Verification | New Anomaly `pkg/verify` models, mutations, `fast-check` oracles, or `specs/*.tla` invariants |
 | Examples | New offline runnable examples under `examples/` tested with `TestClient` |

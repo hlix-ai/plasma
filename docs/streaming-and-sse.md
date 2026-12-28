@@ -24,4 +24,4 @@ stream.write_json_line(item_2)
 stream.finish()
 ```
 
-On the wire, `plasma.serve` encodes streaming responses using `Transfer-Encoding: chunked`, and `plasma.workers/runtime.mjs` pipes chunks through a Web Streams `TransformStream`.
+On the wire, `plasma.serve` sends streaming responses using `Transfer-Encoding: chunked`, and `plasma.workers/runtime.mjs` pipes chunks through a Web Streams `TransformStream`.

@@ -46,7 +46,7 @@
     <section class="hero">
       <div class="container">
         <div class="hero-mark"><img src="./assets/plasma-favicon.svg" width="68" height="68" alt="plasma mark" /></div>
-        <div class="hero-badge"><span class="dot"></span> Blood 0.0.23+ · Zero External Dependencies · MIT</div>
+        <div class="hero-badge"><span class="dot"></span> Blood 0.0.23+ · No Third-Party Dependencies · MIT</div>
         <h1>The <span class="grad-text">Blood-native</span> web framework built for raw speed.</h1>
         <p class="hero-sub">
           Compile-time <code>needs</code>/<code>provide</code> DI, Axum-style typed extractors, automatic OpenAPI 3.1, async HTTP/1.1 keep-alive, and ~140 KiB Cloudflare Workers Wasm — in a single 1.71 MB native binary.
@@ -94,7 +94,7 @@
             <div class="section-kicker">Verified Apple M5 Max Benchmarks</div>
             <h2 class="section-title">Head-to-head vs TypeScript + Hono on Bun 1.4.2</h2>
             <p class="section-desc">
-              Real Hlix backend routes benchmarked over HTTP/1.1 persistent keep-alive comparing native Blood + async <code>plasma.serve</code> against Bun 1.4.2.
+              Real Hlix backend routes benchmarked over HTTP/1.1 persistent keep-alive comparing native Blood + async <code>plasma.serve</code> against Bun 1.4.2. Measured on Plasma 0.1.1, before <code>plasma.serve</code> moved to Blood's official <code>http</code> package.
             </p>
           </div>
         </div>
@@ -329,8 +329,8 @@ provide { Greeter.Friendly, AppHandler } {
               <tr>
                 <td><code>plasma.serve</code></td>
                 <td><code>packages/serve</code></td>
-                <td><span class="pill">[.Net, .Clock]</span></td>
-                <td>Native async HTTP/1.1 persistent keep-alive TCP server with bounded worker-pool concurrency</td>
+                <td><span class="pill">[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]</span></td>
+                <td>HTTP/1.1 and WebSocket server on Blood's official <code>http</code> package, with a bounded number of connections</td>
               </tr>
               <tr>
                 <td><code>plasma.workers</code></td>

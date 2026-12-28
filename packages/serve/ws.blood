@@ -1,7 +1,9 @@
-/// Native TCP RFC 6455 WebSocket upgrade and frame loop for `plasma.serve`,
-/// with subprotocol negotiation, principal continuity, unconditional Ping->Pong,
-/// Expect: 100-continue, total request read deadlines, and shutdown-aware bounded drain.
+/// Runs RFC 6455 WebSocket sessions on connections that finished their upgrade: fragmented messages,
+/// automatic Pong, idle timeout, and Close `1001` at shutdown.
 namespace plasma.serve
+
+/// How often an idle session checks for shutdown and for its idle timeout.
+priv const WS_POLL_MS: i64 = 200i64
 
 priv fn send_ws_close_quiet(conn: std.os.Fd, code: u16, reason: str) needs { std.sys.Net } {
     let err_frame = plasma.WsMessage.Close { code, reason: reason.clone() }.encode_server()
@@ -151,78 +153,34 @@ priv fn process_ws_frame(
     }
 }
 
-priv fn run_ws_session(conn: std.os.Fd, req: plasma.Request, mut buf: std.bytes.Bytes, mut head: u64, config: ServerConfig)
-    needs { plasma.WsHandler, std.sys.Net } fails { std.sys.IoError } {
-    let frag_opcode: Option<plasma.WsOpcode> = .None
-    let frag_buf: Vec<u8> = []
-    let close_code: u16 = 1006u16
-    let close_reason: str = ""
-
-    while true {
-        let view = buf.view_range(head, buf.len())
-        match plasma.ws_decode_frame(view, config.max_request_bytes, true) {
-            .Incomplete => {
-                let got = std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
-                if got == 0u64 { break }
-            },
-            .ProtocolError { code, message } => {
-                send_ws_close_quiet(conn, code, message)
-                close_code = code
-                close_reason = message
-                break
-            },
-            .Frame { frame, consumed } => {
-                head = advance_buffer(mut buf, head, consumed)
-                if process_ws_frame(conn, req, move frame, mut frag_opcode, mut frag_buf, config)? is .Some((c, r)) {
-                    close_code = c
-                    close_reason = r
-                    break
-                }
-            },
-        }
-    }
-    plasma.WsHandler.on_close(req, close_code, close_reason)
-}
-
-priv fn run_ws_session_async(
+/// Exchanges frames until either side closes, and returns the close code and reason.
+priv fn exchange_frames(
     conn: std.os.Fd,
     req: plasma.Request,
     mut buf: std.bytes.Bytes,
-    mut head: u64,
-    has_stop: bool,
     stop: std.sync.Atomic<bool>,
     config: ServerConfig,
-) needs { plasma.WsHandler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+) -> (u16, str) needs { plasma.WsHandler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let head: u64 = 0
     let frag_opcode: Option<plasma.WsOpcode> = .None
     let frag_buf: Vec<u8> = []
-    let close_code: u16 = 1006u16
-    let close_reason: str = ""
+    let idle_limit_ms = config.ws_idle_timeout_ms.to_u64()
     let last_activity_ns = std.perf.now_ns()
 
     while true {
-        if has_stop && stop.load(.Acquire) {
+        if stop.load(.Acquire) {
             send_ws_close_quiet(conn, 1001u16, "server shutting down")
-            close_code = 1001u16
-            close_reason = "server shutting down"
-            break
+            return (1001u16, "server shutting down")
         }
-        let view = buf.view_range(head, buf.len())
-        match plasma.ws_decode_frame(view, config.max_request_bytes, true) {
+        match plasma.ws_decode_frame(buf.view_range(head, buf.len()), config.max_request_bytes, true) {
             .Incomplete => {
                 let idle_ms = (std.perf.now_ns() - last_activity_ns) / 1_000_000u64
-                let ws_idle_limit = config.ws_idle_timeout_ms.to_u64()
-                if ws_idle_limit > 0 && idle_ms >= ws_idle_limit {
+                if idle_limit_ms > 0 && idle_ms >= idle_limit_ms {
                     send_ws_close_quiet(conn, 1001u16, "idle timeout")
-                    close_code = 1001u16
-                    close_reason = "idle timeout"
-                    break
+                    return (1001u16, "idle timeout")
                 }
-                let poll_ms: i64 = if has_stop { 200i64 } else if ws_idle_limit > 0 {
-                    let rem = ws_idle_limit - idle_ms
-                    (if rem < 250u64 { rem } else { 250u64 }).to_i64()
-                } else { 250i64 }
                 let chunk = try {
-                    with_timeout(std.time.millis(poll_ms)) {
+                    with_timeout(std.time.millis(WS_POLL_MS)) {
                         let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
                         let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
                         tmp
@@ -231,395 +189,75 @@ priv fn run_ws_session_async(
                     std.tasks.Timeout => continue,
                     _ => ?,
                 }
-                let got = chunk.len()
-                if got == 0u64 { break }
+                if chunk.len() == 0u64 { return (1006u16, "") }
                 last_activity_ns = std.perf.now_ns()
                 buf.push_bytes(chunk.view_of())
             },
             .ProtocolError { code, message } => {
                 send_ws_close_quiet(conn, code, message)
-                close_code = code
-                close_reason = message
-                break
+                return (code, message)
             },
             .Frame { frame, consumed } => {
                 last_activity_ns = std.perf.now_ns()
                 head = advance_buffer(mut buf, head, consumed)
-                if process_ws_frame(conn, req, move frame, mut frag_opcode, mut frag_buf, config)? is .Some((c, r)) {
-                    close_code = c
-                    close_reason = r
-                    break
+                if process_ws_frame(conn, req, move frame, mut frag_opcode, mut frag_buf, config)? is .Some(closed) {
+                    return closed
                 }
             },
         }
     }
-    plasma.WsHandler.on_close(req, close_code, close_reason)
+    (1006u16, "")
 }
 
-/// Serves an HTTP/1.1 connection that transparently upgrades valid RFC 6455 WebSocket requests
-/// to `plasma.WsHandler` (preserving negotiated subprotocol and enriched `Request` principal).
-pub fn handle_connection_ws(move conn: std.os.Fd, config: ServerConfig)
-    needs { plasma.Handler, plasma.WsHandler, std.sys.Net } fails { std.sys.IoError } {
-    defer std.sys.Net.close_quiet(move conn)
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let head: u64 = 0
-    let served: u64 = 0
-    while true {
-        let close_after = false
-        let sent_continue = false
-        let upgraded_req: Option<plasma.Request> = .None
-        let resp_opt: Option<plasma.Response> = loop () {
-            let unread = buf.len() - head
-            let view = buf.view_range(head, buf.len())
-            let parsed = parse_request(view, config.max_request_bytes)
-            match parsed {
-                .Complete { req, consumed } => {
-                    let wants_ka = request_wants_keep_alive(view, req)
-                    head = advance_buffer(mut buf, head, consumed)
-                    served += 1
-                    if plasma.is_websocket_upgrade(req) {
-                        match plasma.WsHandler.on_connect(req) {
-                            .Ok(conn_res) => {
-                                let hs = (try plasma.ws_handshake_response(conn_res.req, conn_res.protocol)).ok()
-                                    ?? plasma.HttpError.bad_request("invalid websocket upgrade").to_response()
-                                let wire = encode_response_with_keep_alive(hs, false)
-                                std.sys.Net.send(conn, wire.view_of())?
-                                let closed = send_ws_actions(conn, conn_res.actions)?
-                                if !closed {
-                                    upgraded_req = .Some(conn_res.req)
-                                }
-                                close_after = true
-                                break .None
-                            },
-                            .Err(err) => {
-                                close_after = true
-                                break .Some(err.to_response())
-                            },
-                        }
-                    }
-                    let can_ka = config.keep_alive && wants_ka && served < config.max_requests_per_conn
-                    let resp = plasma.Handler.handle(req)
-                    if !can_ka || response_requests_close(resp) {
-                        close_after = true
-                    }
-                    break .Some(resp)
-                },
-                .Invalid { status, message } => {
-                    close_after = true
-                    break .Some(plasma.HttpError.custom(status, "bad_request", message).to_response())
-                },
-                .Incomplete => {
-                    if unread > config.max_request_bytes + 65_536u64 {
-                        close_after = true
-                        break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
-                    }
-                    if !sent_continue {
-                        if request_expects_continue(view) is .Some(decl_len) {
-                            if decl_len > config.max_request_bytes {
-                                close_after = true
-                                break .Some(plasma.HttpError.payload_too_large("request body exceeds max_request_bytes").to_response())
-                            }
-                            std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
-                            sent_continue = true
-                        }
-                    }
-                    let got = std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
-                    if got == 0u64 {
-                        if buf.len() == head {
-                            close_after = true
-                            break .None
-                        }
-                        close_after = true
-                        break .Some(plasma.HttpError.bad_request("incomplete HTTP request").to_response())
-                    }
-                },
-            }
-        }
-        if upgraded_req is .Some(ws_req) {
-            run_ws_session(conn, ws_req, mut buf, mut head, config)?
-            break
-        }
-        let .Some(resp) = resp_opt else { break }
-        send_response_streaming(conn, resp, !close_after)?
-        if close_after { break }
+/// Advances the read cursor `head` by `consumed`, clearing or amortizing compaction of `buf`.
+priv fn advance_buffer(mut buf: std.bytes.Bytes, head: u64, consumed: u64) -> u64 {
+    let next_head = head + consumed
+    if next_head >= buf.len() {
+        buf.clear()
+        return 0u64
     }
+    let rem = buf.len() - next_head
+    if next_head >= 4096u64 && next_head >= rem {
+        buf.copy_within(0, next_head, rem)
+        buf.truncate(rem)
+        return 0u64
+    }
+    next_head
 }
 
-priv fn handle_connection_ws_async_inner(
-    move conn: std.os.Fd,
-    has_stop: bool,
+/// Runs queued WebSocket sessions one at a time until `sessions` closes. `open` counts the sessions
+/// that are queued or running.
+priv fn run_sessions(
+    sessions: std.sync.Channel<WsSession>,
+    open: std.sync.Atomic<u64>,
     stop: std.sync.Atomic<bool>,
     config: ServerConfig,
-) needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
-    defer std.sys.Net.close_quiet(move conn)
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let head: u64 = 0
-    let served: u64 = 0
+) needs { plasma.WsHandler, std.sys.Net, std.tasks.Tasks } {
     while true {
-        let close_after = false
-        let upgraded_req: Option<plasma.Request> = .None
-        let sent_continue = false
-        let req_start_ns: Option<u64> = .None
-        let resp_opt: Option<plasma.Response> = loop () {
-            let unread = buf.len() - head
-            let view = buf.view_range(head, buf.len())
-            let parsed = parse_request(view, config.max_request_bytes)
-            match parsed {
-                .Complete { req, consumed } => {
-                    let wants_ka = request_wants_keep_alive(view, req)
-                    head = advance_buffer(mut buf, head, consumed)
-                    served += 1
-                    if plasma.is_websocket_upgrade(req) {
-                        match plasma.WsHandler.on_connect(req) {
-                            .Ok(conn_res) => {
-                                let hs = (try plasma.ws_handshake_response(conn_res.req, conn_res.protocol)).ok()
-                                    ?? plasma.HttpError.bad_request("invalid websocket upgrade").to_response()
-                                let wire = encode_response_with_keep_alive(hs, false)
-                                std.sys.Net.send(conn, wire.view_of())?
-                                let closed = send_ws_actions(conn, conn_res.actions)?
-                                if !closed {
-                                    upgraded_req = .Some(conn_res.req)
-                                }
-                                close_after = true
-                                break .None
-                            },
-                            .Err(err) => {
-                                close_after = true
-                                break .Some(err.to_response())
-                            },
-                        }
-                    }
-                    let can_ka = config.keep_alive && wants_ka && served < config.max_requests_per_conn
-                    let resp = plasma.Handler.handle(req)
-                    if !can_ka || response_requests_close(resp) {
-                        close_after = true
-                    }
-                    break .Some(resp)
-                },
-                .Invalid { status, message } => {
-                    close_after = true
-                    break .Some(plasma.HttpError.custom(status, "bad_request", message).to_response())
-                },
-                .Incomplete => {
-                    if unread > config.max_request_bytes + 65_536u64 {
-                        close_after = true
-                        break .Some(plasma.HttpError.payload_too_large("request exceeded size limit").to_response())
-                    }
-                    if !sent_continue {
-                        if request_expects_continue(view) is .Some(decl_len) {
-                            if decl_len > config.max_request_bytes {
-                                close_after = true
-                                break .Some(plasma.HttpError.payload_too_large("request body exceeds max_request_bytes").to_response())
-                            }
-                            std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
-                            sent_continue = true
-                        }
-                    }
-                    let timed_out = false
-                    let got = if served > 0 && unread == 0 && config.keep_alive_idle_ms > 0 {
-                        let chunk = try {
-                            with_timeout(std.time.millis(config.keep_alive_idle_ms.to_i64())) {
-                                let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
-                                let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
-                                tmp
-                            }
-                        } catch {
-                            std.tasks.Timeout => std.bytes.Bytes.with_capacity(0),
-                            _ => ?,
-                        }
-                        let n = chunk.len()
-                        if n > 0 {
-                            req_start_ns = .Some(std.perf.now_ns())
-                            buf.push_bytes(chunk.view_of())
-                        }
-                        n
-                    } else if config.read_timeout_ms > 0 {
-                        let start_ns = match req_start_ns {
-                            .Some(t) => t,
-                            .None => {
-                                let now = std.perf.now_ns()
-                                req_start_ns = .Some(now)
-                                now
-                            },
-                        }
-                        let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
-                        if elapsed_ms >= config.read_timeout_ms {
-                            timed_out = true
-                            0u64
-                        } else {
-                            let rem_ms = config.read_timeout_ms - elapsed_ms
-                            let chunk = try {
-                                with_timeout(std.time.millis(rem_ms.to_i64())) {
-                                    let tmp = std.bytes.Bytes.with_capacity(config.read_chunk_bytes)
-                                    let _ = std.sys.Net.recv_upto(conn, mut tmp, config.read_chunk_bytes)?
-                                    tmp
-                                }
-                            } catch {
-                                std.tasks.Timeout => {
-                                    timed_out = true
-                                    std.bytes.Bytes.with_capacity(0)
-                                },
-                                _ => ?,
-                            }
-                            let n = chunk.len()
-                            if n > 0 {
-                                buf.push_bytes(chunk.view_of())
-                            }
-                            n
-                        }
-                    } else {
-                        std.sys.Net.recv_upto(conn, mut buf, config.read_chunk_bytes)?
-                    }
-                    if timed_out {
-                        close_after = true
-                        break .Some(plasma.HttpError.custom(408, "request_timeout", "request read timed out").to_response())
-                    }
-                    if got == 0u64 {
-                        if buf.len() == head {
-                            close_after = true
-                            break .None
-                        }
-                        close_after = true
-                        break .Some(plasma.HttpError.bad_request("incomplete HTTP request").to_response())
-                    }
-                },
-            }
-        }
-        if upgraded_req is .Some(ws_req) {
-            run_ws_session_async(conn, ws_req, mut buf, mut head, has_stop, stop, config)?
-            break
-        }
-        let .Some(resp) = resp_opt else { break }
-        send_response_streaming(conn, resp, !close_after)?
-        if close_after { break }
+        let session = try { sessions.recv()? } catch { std.sync.ChannelClosed => break }
+        run_session(move session, stop, config)
+        let _ = open.fetch_sub(1u64, .AcqRel)
     }
 }
 
-/// Async version of `handle_connection_ws` enforcing total `read_timeout_ms` (`408`),
-/// `keep_alive_idle_ms`, `ws_idle_timeout_ms`, subprotocol negotiation, and principal continuity.
-pub fn handle_connection_ws_async(move conn: std.os.Fd, config: ServerConfig)
-    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
-    let never_stop = std.sync.Atomic.new(false)
-    handle_connection_ws_async_inner(move conn, false, never_stop, config)?
+priv fn run_session(move session: WsSession, stop: std.sync.Atomic<bool>, config: ServerConfig)
+    needs { plasma.WsHandler, std.sys.Net, std.tasks.Tasks } {
+    let WsSession { conn, buf, req, actions } = move session
+    defer std.sys.Net.close_quiet(move conn)
+    let (code, reason) = try {
+        // The `http` server leaves the socket in non-blocking mode.
+        std.sys.Net.set_nonblocking(conn, false)?
+        if send_ws_actions(conn, actions)? { return }
+        exchange_frames(conn, req, mut buf, stop, config)?
+    } catch {
+        std.sys.IoError { .. } => (1006u16, ""),
+    }
+    plasma.WsHandler.on_close(req, code, reason)
 }
 
-/// Accepts and serves up to `max_connections` HTTP/1.1 + WebSocket connections sequentially.
-pub fn serve_n_ws(listener: std.os.Fd, max_connections: u64, config: ServerConfig)
-    needs { plasma.Handler, plasma.WsHandler, std.sys.Net } fails { std.sys.IoError } {
-    let served: u64 = 0
-    while served < max_connections {
-        let conn = std.sys.Net.accept(listener)?
-        let _ok = try {
-            handle_connection_ws(move conn, config)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        served += 1
-    }
-}
-
-/// Accepts and serves HTTP/1.1 + WebSocket connections concurrently until `stop` becomes `true`,
-/// sending Close `1001` to open WebSockets and draining up to `config.drain_timeout_ms`.
-pub fn serve_until_async_ws(listener: std.os.Fd, stop: std.sync.Atomic<bool>, config: ServerConfig)
-    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.tasks.Tasks } {
-    try_set_nonblocking(listener)
-    let workers = worker_count(config)
-    scope {
-        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..workers {
-            let t = fork {
-                while !stop.load(.Acquire) {
-                    let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch {
-                        std.sys.IoError { kind: .WouldBlock, .. } => {
-                            if !sleep_poll() { break }
-                            continue
-                        },
-                        std.sys.IoError { .. } => break,
-                    }
-                    let _ok = try {
-                        handle_connection_ws_async_inner(move conn, true, stop, config)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                }
-            }
-            handles.push(move t)
-        }
-        join_workers_bounded(move handles, config.drain_timeout_ms)
-    }
-}
-
-/// Accepts and serves HTTP/1.1 + WebSocket connections concurrently until `signals` delivers
-/// a termination signal, sending Close `1001` to open WebSockets and draining up to `drain_timeout_ms`.
-pub fn serve_on_signals_ws(listener: std.os.Fd, signals: std.sys.SignalWatcher, config: ServerConfig)
-    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
-    try_set_nonblocking(listener)
-    let stop = std.sync.Atomic.new(false)
-    let workers = worker_count(config)
-    scope {
-        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..workers {
-            let t = fork {
-                while !stop.load(.Acquire) {
-                    let conn = try { std.sys.Net.accept_nonblocking(listener)? } catch {
-                        std.sys.IoError { kind: .WouldBlock, .. } => {
-                            if !sleep_poll() { break }
-                            continue
-                        },
-                        std.sys.IoError { .. } => break,
-                    }
-                    let _ok = try {
-                        handle_connection_ws_async_inner(move conn, true, stop, config)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                }
-            }
-            handles.push(move t)
-        }
-        while !stop.load(.Acquire) {
-            let got = try {
-                std.sys.Signals.wait(signals, .Some(25_000_000u64))?
-            } catch {
-                std.sys.IoError { .. } => break,
-            }
-            if got.is_some() {
-                stop.store(true, .Release)
-                break
-            }
-        }
-        stop.store(true, .Release)
-        join_workers_bounded(move handles, config.drain_timeout_ms)
-    }
-}
-
-/// Accepts and serves HTTP/1.1 + WebSocket connections concurrently across a bounded async worker pool.
-pub fn serve_async_ws(listener: std.os.Fd, config: ServerConfig)
-    needs { plasma.Handler, plasma.WsHandler, std.sys.Net, std.tasks.Tasks } {
-    let workers = worker_count(config)
-    scope {
-        let handles: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        for _ in 0..workers {
-            let t = fork {
-                while true {
-                    let conn = try { std.sys.Net.accept(listener)? } catch {
-                        std.sys.IoError { .. } => break,
-                    }
-                    let _ok = try {
-                        handle_connection_ws_async(move conn, config)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                }
-            }
-            handles.push(move t)
-        }
-        std.Vec.drain_with(move handles) { move t =>
-            std.tasks.Task.join_ok(move t)
-        }
-    }
+/// Closes a WebSocket that the server has no room for.
+priv fn refuse_session(move session: WsSession) needs { std.sys.Net } {
+    let WsSession { conn, .. } = move session
+    send_ws_close_quiet(conn, 1013u16, "server is busy")
+    std.sys.Net.close_quiet(move conn)
 }

@@ -1,0 +1,55 @@
+/// Tests for live SSE on a simulated socket.
+namespace plasma.serve
+
+test "LiveSseWriter streams chunked SSE frames incrementally over simulated socket" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+    } {
+        let listener = listen_localhost(8093)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8093), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let conn = std.sys.Net.accept(listener)?
+        {
+            let writer = LiveSseWriter.begin(move conn, 200u16, [])?
+            defer writer.close()
+            writer.send_comment("keep-alive")?
+            writer.send_event(plasma.sse_event("tick", "one"))?
+        }
+
+        let rx = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 1024)?
+        let wire = rx.to_str()?
+        assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+        assert wire.contains("transfer-encoding: chunked\r\n")
+        assert wire.contains(": keep-alive\n\n")
+        assert wire.contains("event: tick\ndata: one\n\n")
+        assert wire.ends_with("0\r\n\r\n")
+    }
+}
+
+test "serve_live_sse pulls events until there are none" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.NetEnv,
+    } {
+        let listener = listen_localhost(8096)?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(8096), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let conn = std.sys.Net.accept(listener)?
+        serve_live_sse(move conn, 200u16, []) { seq =>
+            if seq == 0 { .Some(plasma.sse_event("live", "first")) } else { .None }
+        }
+        let rx = std.bytes.Bytes.with_capacity(512)
+        let _ = std.sys.Net.recv_upto(client, mut rx, 512)?
+        let out = rx.to_str()?
+        assert out.contains("event: live\ndata: first\n\n")
+        assert out.ends_with("0\r\n\r\n")
+    }
+}

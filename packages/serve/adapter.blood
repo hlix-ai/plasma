@@ -1,0 +1,201 @@
+/// Connects `plasma.Handler` and `plasma.WsHandler` to Blood's official `http` server.
+namespace plasma.serve
+
+/// How long an upgrade may wait for its `101` to flush before it is forgotten.
+priv const UPGRADE_WAIT_NS: u64 = 60_000_000_000u64
+
+/// A WebSocket that finished its handshake and waits for a session task.
+priv linear struct WsSession {
+    conn: std.os.Fd,
+    buf: std.bytes.Bytes,
+    req: plasma.Request,
+    actions: Vec<plasma.WsAction>,
+}
+
+/// A streamed response that `http` pulls one chunk at a time.
+priv struct OpenStream { chunks: Vec<Vec<u8>>, next: u64 = 0 }
+
+/// An accepted WebSocket whose `101` is not sent yet.
+priv struct PendingUpgrade { req: plasma.Request, actions: Vec<plasma.WsAction>, start_ns: u64 }
+
+/// Runs `plasma.Handler` as an `http.Exchange`. Upgraded connections go to `sessions` when
+/// `websockets` is true; otherwise upgrade requests reach the handler as ordinary requests.
+/// `open` counts WebSocket sessions, up to `max_sessions`.
+/// No routes are registered because `http` also calls `handle` for unmatched requests, so
+/// Plasma's own router decides 404 and 405.
+priv layer PlasmaExchange(websockets: bool, sessions: std.sync.Channel<WsSession>, open: std.sync.Atomic<u64>, max_sessions: u64): http.Exchange
+    needs { plasma.Handler, plasma.WsHandler, std.sys.Net } {
+    let streams: std.sync.Mutex<Map<u64, OpenStream>> = std.sync.Mutex.new(Map.new())
+    let upgrades: std.sync.Mutex<Map<u64, PendingUpgrade>> = std.sync.Mutex.new(Map.new())
+    // Set by `handle` and read by `on_send`, which `http` calls next on the same thread.
+    let close_after: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let id = meta.request_id
+        let .Some(preq) = to_plasma_request(req) else {
+            return .Reply(to_http_response(method_not_supported()))
+        }
+        if websockets && plasma.is_websocket_upgrade(preq) {
+            let accepted = match plasma.WsHandler.on_connect(preq) {
+                .Ok(r) => r,
+                .Err(err) => return .Reply(to_http_response(err.to_response())),
+            }
+            let hs = match (try plasma.ws_handshake_response(accepted.req, accepted.protocol)) {
+                .Ok(r) => r,
+                .Err(err) => return .Reply(to_http_response(err.to_response())),
+            }
+            upgrades.with { mut m =>
+                // `http` does not report upgrades whose client left before the `101` was sent.
+                m.retain { _, u => meta.start_ns <= u.start_ns + UPGRADE_WAIT_NS }
+                m.insert(id, PendingUpgrade { req: accepted.req, actions: accepted.actions, start_ns: meta.start_ns })
+            }
+            return .Upgrade { head: to_response_head(hs, true), flight: http.FlightId.new(id) }
+        }
+        let resp = plasma.Handler.handle(preq)
+        if !resp.is_stream {
+            close_after.with { mut c => c = asks_to_close(resp) }
+            return .Reply(to_http_response(resp))
+        }
+        streams.with { mut m => m.insert(id, OpenStream { chunks: stream_chunks(resp) }) }
+        .Pull { head: to_response_head(resp, false), flight: http.FlightId.new(id) }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if close_after.with({ mut c => std.mem.replace(mut c, false) }) {
+            head.headers.set("Connection", "close") ?? ()
+        }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let step: http.PullStep = .Abort
+        streams.with { mut m =>
+            let _ = m.modify(flight.raw(), { mut s =>
+                if s.next < s.chunks.len() { out.push_bytes(s.chunks[s.next]) }
+                s.next += 1
+                step = if s.next < s.chunks.len() { .More } else { .Done }
+            })
+        }
+        step
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        match upgrades.with({ mut m => m.remove(flight.raw()) }) {
+            .Some(PendingUpgrade { req, actions, .. }) => {
+                let (conn, buf) = detached.into_fd()
+                let session = WsSession { conn: move conn, buf: move buf, req, actions }
+                if open.fetch_add(1u64, .AcqRel) >= max_sessions {
+                    let _ = open.fetch_sub(1u64, .AcqRel)
+                    refuse_session(move session)
+                    return .None
+                }
+                match sessions.try_send(move session) {
+                    .Ok(()) => {},
+                    .Err(.Full { item }) => refuse_session(move item),
+                    .Err(.Closed { item }) => refuse_session(move item),
+                }
+                .None
+            },
+            _ => .Some(move detached),
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        streams.with { mut m => let _ = m.remove(meta.request_id) }
+    }
+}
+
+priv fn method_not_supported() -> plasma.Response {
+    plasma.HttpError.custom(501, "not_implemented", "method not supported").to_response()
+}
+
+/// Converts an official request, or returns `None` for methods Plasma does not model.
+priv fn to_plasma_request(req: http.Request) -> Option<plasma.Request> {
+    let method = plasma.Method.from_str(http.method_name(req.method())) ?? return .None
+    let path = std.text.from_utf8_lossy(req.path())
+    let query = std.text.from_utf8_lossy(req.query())
+    let target = if query.is_empty() { path } else { "$path?$query" }
+    let out = plasma.Request { headers: read_headers(req), ..plasma.Request.new(method, target) }
+    let body = req.body_bytes()
+    if body.is_empty() { return .Some(out) }
+    match (try std.text.from_utf8_slice(body)) {
+        .Ok(text) => .Some(plasma.Request { body: text, ..out }),
+        .Err(_) => .Some(out.with_bytes(body.to_vec())),
+    }
+}
+
+/// Converts a buffered Plasma response.
+priv fn to_http_response(resp: plasma.Response) -> http.Response {
+    let body = resp.raw_bytes()
+    let out = if body.is_empty() {
+        http.Response.empty(resp.status)
+    } else {
+        http.Response.bytes(resp.status, move body)
+    }
+    for h in resp.headers {
+        if keeps_header(h, false) { out = out.with_added_header(h.name, h.value) }
+    }
+    out
+}
+
+/// Converts the status and headers of a streamed or upgraded response.
+priv fn to_response_head(resp: plasma.Response, upgrade: bool) -> http.ResponseHead {
+    let out = http.ResponseHead.new(resp.status)
+    for h in resp.headers {
+        // An invalid header is dropped, so a handler cannot split the response.
+        if keeps_header(h, upgrade) { out.headers.append(h.name, h.value) ?? () }
+    }
+    out
+}
+
+priv fn asks_to_close(resp: plasma.Response) -> bool {
+    resp.headers.any { h => h.name.eq_ignore_ascii_case("connection") && h.value.trim().eq_ignore_ascii_case("close") }
+}
+
+/// `http` writes the framing headers itself. Only an upgrade needs its own `Connection` header.
+priv fn keeps_header(h: plasma.Header, upgrade: bool) -> bool {
+    if h.name.eq_ignore_ascii_case("connection") { return upgrade }
+    !h.name.eq_ignore_ascii_case("content-length") && !h.name.eq_ignore_ascii_case("transfer-encoding")
+}
+
+priv fn read_headers(req: http.Request) -> Vec<plasma.Header> {
+    let out: Vec<plasma.Header> = []
+    let rx = req.rx.view_of()
+    let at = req.head.headers.off.to_u64()
+    let end = at + req.head.headers.len.to_u64()
+    if end > rx.len() { return out }
+    while at < end {
+        let eol = http.line_end_of(rx, at, end)
+        let colon = http.token_end(rx, at, eol)
+        if colon > at && colon < eol {
+            out.push(plasma.Header {
+                name: std.text.lower(std.text.from_utf8_lossy(rx[at..colon])),
+                value: std.text.from_utf8_lossy(rx[(colon + 1)..eol]).trim(),
+            })
+        }
+        at = eol + 2
+    }
+    out
+}
+
+/// The non-empty chunks of a streamed response, in order.
+priv fn stream_chunks(resp: plasma.Response) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !resp.stream_chunks.is_empty() {
+        for item in resp.stream_chunks {
+            match item {
+                .Text(t) => out.push(std.bytes.of_str(t)),
+                .Bytes(b) => out.push(b.clone()),
+            }
+        }
+    } else if !resp.chunks_bytes.is_empty() {
+        for b in resp.chunks_bytes { out.push(b.clone()) }
+    } else if !resp.chunks.is_empty() {
+        for t in resp.chunks { out.push(std.bytes.of_str(t)) }
+    } else {
+        out.push(std.bytes.of_str(resp.body))
+    }
+    out.retain({ c => !c.is_empty() })
+    out
+}

@@ -1,9 +1,0 @@
-/// The unchanged `hello_api` handler, served by the official `http` package.
-namespace hello_http
-
-pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, hello_api.Greeter.Friendly, hello_api.AppHandler, plasma.host.PlasmaApp } {
-        std.sys.Stdio.eprintln("http://127.0.0.1:8099/hello/Mo")
-        http.serve(8099)?
-    }
-}

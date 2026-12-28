@@ -58,7 +58,7 @@ priv fn router() -> plasma.Router {
         )
 }
 
-priv layer AppHandler: plasma.Handler needs { Greeter } {
+pub layer AppHandler: plasma.Handler needs { Greeter } {
     fn handle(req: plasma.Request) -> plasma.Response {
         router().dispatch(req) { name, ctx =>
             try {

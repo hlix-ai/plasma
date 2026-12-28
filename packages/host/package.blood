@@ -1,0 +1,10 @@
+/// Serves a `plasma.Handler` on Blood's official `http` package (spike).
+Package {
+    name: "plasma.host"
+    version: "0.1.1"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "plasma", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -101,7 +101,8 @@ jobs:
           "$HOME/.blood/bin/blood" --version
 
       - name: Install the Blood version pinned in workspace.blood
-        run: blood toolchain install "$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)"
+        run: |
+          blood toolchain install "$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)"
 
       - name: Install verification oracle dependencies (fast-check)
         run: npm ci --prefix verification

@@ -6,7 +6,7 @@ Thank you for contributing to **Plasma**! See [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ### Prerequisites
 
-- **Blood 0.0.26+** installed on `PATH` (or at `$HOME/.blood/bin/blood`).
+- **Blood 0.0.28+** installed on `PATH` (or at `$HOME/.blood/bin/blood`).
 - **Node.js 20+** and **Rust `stable` `wasm-ld`** (or `BLOOD_WASM_LD`) for building `packages/workers/wasm` and running the `fast-check` / differential oracle tests.
 - *(Optional)* **TLA+ TLC** (`tlc`) on `PATH` to model-check `specs/*.tla` directly.
 
@@ -45,7 +45,7 @@ Always pass an explicit path to `blood lint` so it skips external test dependenc
 2. **Keep `packages/core` pure (`caps: []`).** It must never perform socket, filesystem, clock, or environment I/O directly, and must have zero runtime dependencies (`deps`).
 3. **No third-party runtime deps.** Only `packages/serve` uses Blood's official `http` package. Verification dependencies like Anomaly's `pkg/verify` belong strictly under `test_deps` (`test_only: true`).
 4. **Zero global mutable state.** Keep stateful middleware layers scoped to `std.sync.Mutex<T>` inside the `layer` frame so each `provide` block is isolated and concurrency-safe.
-5. **Follow Blood 0.0.26 idioms:**
+5. **Follow Blood 0.0.28 idioms:**
    - Use `//` and `///` comments only (no `/* */`).
    - Use plain `let` (no `let mut`).
    - Mark exported items `pub` and internal helpers `priv`. Use free `priv fn` helpers for cross-file package-internal calls.

@@ -61,9 +61,9 @@ jobs:
           done
 
       - name: Install Blood from workspace.blood
-        uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211 # v0.0.28
         with:
-          # This action caches ~/.cache/blood/pkgs, but 0.0.26 uses ~/.cache/blood/v1/pkgs.
+          # This action caches ~/.cache/blood/pkgs, but 0.0.28 uses ~/.cache/blood/v1/pkgs.
           cache: "false"
 
       - name: Install verification oracle dependencies (fast-check)

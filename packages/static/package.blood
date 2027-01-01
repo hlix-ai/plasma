@@ -1,7 +1,7 @@
 /// Static file serving middleware for Plasma with path-traversal jail, ETag, and Range support.
 Package {
     name: "plasma.static"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: [.Fs]
     deps: [Dep { name: "plasma", caps: [] }]
     test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]

@@ -1,7 +1,7 @@
 /// Serves Plasma handlers on Blood's official `http` package, with WebSockets and live SSE.
 Package {
     name: "plasma.serve"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "plasma", caps: [] }

@@ -1,7 +1,7 @@
 /// Minimal offline Plasma API demonstrating `needs`/`provide` services, extractors, and OpenAPI 3.1.
 Package {
     name: "hello_api"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "hello_api.main"
     caps: [.Stdio]
     deps: [Dep { name: "plasma", caps: [] }]

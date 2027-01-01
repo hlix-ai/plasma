@@ -1,19 +1,7 @@
 # Security Policy
 
-## Reporting a Vulnerability
-
-Do not open a public GitHub issue for security vulnerabilities.
-
-Please report vulnerabilities privately using GitHub Private Vulnerability Reporting for `hlix-ai/plasma`:
-
-- https://github.com/hlix-ai/plasma/security/advisories/new
-
-Include as much of the following as you can:
-
-- A description of the issue and its potential impact
-- Affected package(s), file path(s), and commit or version
-- Steps to reproduce or a minimal proof of concept
-- Any suggested fix or mitigation
+> [!IMPORTANT]
+> Plasma is no longer maintained. It gets no more security fixes, and this repository takes no new reports.
 
 ## Security Notes
 

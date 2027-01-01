@@ -1,7 +1,7 @@
 /// Offline CRUD Todo API showcasing all three Blood-native Plasma patterns and OpenAPI 3.1.
 Package {
     name: "crud_todo_openapi"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "crud_todo_openapi.main"
     caps: [.Stdio]
     deps: [Dep { name: "plasma", caps: [] }]

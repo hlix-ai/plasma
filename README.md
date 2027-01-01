@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **Plasma is no longer maintained.** The Blood team now builds [blood-web](https://github.com/anomalyco/blood-web), the official web framework for Blood. Use it for web apps. For a plain API, use Blood's official [`http`](https://github.com/anomalyco/blood/tree/dev/pkg/http) package. Plasma stays here to read and use, but it gets no more updates. We will support blood-web with bug reports and feature ideas.
+>
+> The last release is [v0.1.2](https://github.com/hlix-ai/plasma/releases/tag/v0.1.2), for Blood 0.0.28.
+
 <div align="center">
 
 <picture>
@@ -22,8 +27,6 @@
   <a href="#workspace-packages">Packages</a> ·
   <a href="https://plasma.hlix.ai/#docs">Docs</a> ·
   <a href="#part-of-the-hlix-open-source-blood-stack">Blood Stack</a>
-  <br/>
-  ⭐ <a href="https://github.com/hlix-ai/plasma">Support us with a star on GitHub</a>
 </p>
 
 </div>
@@ -147,14 +150,11 @@ Runs `blood check`, `blood lint` on every package and example, `blood test`, all
 
 MIT — Copyright (c) 2026 hlix-ai. See [LICENSE](LICENSE).
 
-> [!TIP]
-> **Enjoying Plasma?** Support the project with a star on GitHub: [⭐ Star hlix-ai/plasma](https://github.com/hlix-ai/plasma). It helps other Blood developers discover it, and it genuinely helps us keep improving it.
-
 ## Part of the Hlix Open-Source Blood Stack
 
 | Project | What it does | Docs | Source |
 | --- | --- | --- | --- |
-| **plasma** | Blood-native web framework with compile-time DI, OpenAPI 3.1, async HTTP/1.1 keep-alive, and Cloudflare Workers Wasm | [plasma.hlix.ai](https://plasma.hlix.ai) | [hlix-ai/plasma](https://github.com/hlix-ai/plasma) |
+| **plasma** (no longer maintained) | Blood-native web framework with compile-time DI, OpenAPI 3.1, async HTTP/1.1 keep-alive, and Cloudflare Workers Wasm | [plasma.hlix.ai](https://plasma.hlix.ai) | [hlix-ai/plasma](https://github.com/hlix-ai/plasma) |
 | **bloody-agents** | Durable serverless agent runtime with append-only replay logs, human approvals, and explicit capabilities | [agents.hlix.ai](https://agents.hlix.ai) | [hlix-ai/bloody-agents](https://github.com/hlix-ai/bloody-agents) |
 | **bloody-checks** | Incremental content-hashed verification runner and native Blood policy scanner | [checks.hlix.ai](https://checks.hlix.ai) | [hlix-ai/bloody-checks](https://github.com/hlix-ai/bloody-checks) |
 

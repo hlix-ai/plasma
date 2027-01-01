@@ -1,7 +1,7 @@
 /// Offline SSE and NDJSON streaming example built on Plasma.
 Package {
     name: "sse_streaming"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "sse_streaming.main"
     caps: [.Stdio]
     deps: [Dep { name: "plasma", caps: [] }]

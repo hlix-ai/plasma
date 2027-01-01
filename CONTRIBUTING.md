@@ -1,5 +1,8 @@
 # Contributing to Plasma
 
+> [!IMPORTANT]
+> Plasma is no longer maintained, so this repository takes no more issues or pull requests. This guide stays for people who work on a fork.
+
 Thank you for contributing to **Plasma**! See [ARCHITECTURE.md](ARCHITECTURE.md) for the design overview and [docs/formal-verification.md](docs/formal-verification.md) for the verification layers.
 
 ## Getting Started
